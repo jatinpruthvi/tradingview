@@ -129,6 +129,9 @@
   <button class="tab" data-tab="suggest">Suggestions</button>
   <button class="tab" data-tab="scan">Scan</button>
   <button class="tab" data-tab="journal">Journal</button>
+  <button class="tab" data-tab="variants">Variants</button>
+  <button class="tab" data-tab="options">Options</button>
+  <button class="tab" data-tab="chain">Chain</button>
   <button class="tab" data-tab="backtest">Backtest</button>
 </nav>
 
@@ -192,6 +195,103 @@
     </div>
   </section>
 
+  <!-- ------------------------------------------------------------ variants -->
+  <section class="pane" id="pane-variants">
+    <div class="card">
+      <h2>ORB variants — isolated hypotheses on one identical sample</h2>
+      <div class="hint">
+        Each row is the same rule with one change. Δ columns are against <b>baseline</b>.
+        Every deflated Sharpe is penalised for the full trial count, so searching thirteen
+        variants cannot masquerade as a single test.
+      </div>
+      <div class="body">
+        <div class="row" style="margin-bottom:10px">
+          <label class="mut">Preset</label>
+          <select id="variantPreset"><option value="orb">orb</option></select>
+          <label class="chk"><input type="checkbox" id="variantWF"> walk-forward OOS</label>
+          <button id="btnVariants" class="primary">Run variants</button>
+          <span class="mut" id="variantNote"></span>
+        </div>
+        <div class="scroll" id="variantsTable">
+          <div class="mut">Press “Run variants”. Thirteen studies on one sample takes a
+          minute or two; the status bar shows elapsed time while it runs.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------------- options -->
+  <section class="pane" id="pane-options">
+    <div class="card">
+      <h2>Options — buying Calls/Puts on the bar signals</h2>
+      <div class="hint">
+        A spot backtest says nothing about buying premium: Gamma, Theta, IV above realised
+        vol and the wider percentage spread on premium are modelled here with Black-Scholes.
+        The assumptions are printed with the table, because the numbers are a model, not fills.
+      </div>
+      <div class="body">
+        <div class="row" style="margin-bottom:10px">
+          <label class="mut">Strategy</label><select id="optStrategy"></select>
+          <button id="btnOptions" class="primary">Run option sweep</button>
+          <span class="mut" id="optNote"></span>
+        </div>
+        <div class="scroll" id="optionsTable">
+          <div class="mut">Press “Run option sweep”.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- --------------------------------------------------------------- chain -->
+  <section class="pane" id="pane-chain">
+    <div class="card" style="margin-bottom:14px">
+      <h2>Call / Put read-out</h2>
+      <div class="hint">
+        The same chain levels, stated once in the direction they point: CALL when resistance
+        is shifting up and spot is above EOR, PUT when support is shifting down and spot is
+        below EOS, WAIT when the walls disagree. A rule over measured levels, not a tested
+        edge — the panel is still being collected before anyone can claim it works.
+      </div>
+      <div class="body" id="ltpSuggest">
+        <div class="mut">Press “Snapshot” to read today's chain.</div>
+      </div>
+    </div>
+    <div class="two">
+      <div class="stack">
+        <div class="card">
+          <h2>LTP Calculator — live snapshot (record-only)</h2>
+          <div class="hint">
+            Volume-based support/resistance walls, WTT/WTB shifting, COA regime and
+            EOR/EOS. Observational: nothing here feeds the ORB ranking or the shortlist
+            until the panel has been tested against forward returns.
+          </div>
+          <div class="body">
+            <div class="row" style="margin-bottom:10px">
+              <label class="mut">Symbols</label>
+              <input id="ltpSymbols" value="NIFTY" size="22" />
+              <label class="mut">min DTE</label>
+              <input id="ltpMinDte" type="number" value="0" min="0" max="90" style="width:72px" />
+              <button id="btnLtp" class="primary">Snapshot</button>
+              <button id="btnLtpRecord">Record to panel</button>
+            </div>
+            <div class="scroll" id="ltpTable">
+              <div class="mut">Press “Snapshot” to read today's chain. “Record to panel”
+              writes the same rows to the forward-collected parquet.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="card">
+          <h2>LTP panel — what has accumulated</h2>
+          <div class="body scroll" id="ltpPanel">
+            <div class="mut">Open this tab to read the panel.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- ------------------------------------------------------------ backtest -->
   <section class="pane" id="pane-backtest">
     <div class="two">
@@ -241,7 +341,7 @@
 const $ = (id) => document.getElementById(id);
 const state = { cfg:null, chart:null, candle:null, volume:null, rsiChart:null, rsiLine:null,
                 eqChart:null, eqLine:null, series:[], marks:null, chartLoaded:false,
-                backtestLoaded:false, statusOwner:null };
+                backtestLoaded:false, ltpPanelLoaded:false, statusOwner:null };
 
 // reasons and warnings come from our own code but carry user-visible text
 const escapeHtml = (t)=> String(t==null?'':t)
@@ -336,6 +436,9 @@ async function boot(){
   fill('timeframe', av.timeframes, c.timeframe.execution);
   fill('datasource', av.data_sources, c.data_source);
   fill('symbol', c.symbols, c.symbols[0]);
+  // The option sweep replays a strategy's bar signals, so it defaults to ORB when
+  // that setup is registered - it is the one with intraday, session-anchored signals.
+  fill('optStrategy', av.strategies, av.strategies.indexOf('orb') >= 0 ? 'orb' : c.strategy.name);
   fillUniverse(c);
   $('srcTag').textContent = `${c.market} · ${c.timeframe.execution} · ${c.data_source}`;
   renderRisk(c);
@@ -347,6 +450,10 @@ async function boot(){
   $('btnReview').addEventListener('click', runReview);
   $('btnSuggest').addEventListener('click', runSuggest);
   $('btnScan').addEventListener('click', runScan);
+  $('btnVariants').addEventListener('click', runVariants);
+  $('btnOptions').addEventListener('click', runOptions);
+  $('btnLtp').addEventListener('click', ()=>runLtp(false));
+  $('btnLtpRecord').addEventListener('click', ()=>runLtp(true));
   $('btnReport').addEventListener('click', loadReport);
   for(const b of document.querySelectorAll('.tab'))
     b.addEventListener('click', ()=>showTab(b.dataset.tab));
@@ -393,6 +500,12 @@ function showTab(name){
   if(name === 'backtest' && !state.backtestLoaded){
     state.backtestLoaded = true;
     runBacktest();
+  }
+  // Reading the panel is a local parquet read, so it can happen on first open. The
+  // live chain snapshot is a network call and stays a button.
+  if(name === 'chain' && !state.ltpPanelLoaded){
+    state.ltpPanelLoaded = true;
+    loadLtpPanel();
   }
 }
 function pickSymbol(sym){
@@ -1096,6 +1209,266 @@ async function runScan(){
     for(const e of (r.errors||[]))
       $('scanTable').insertAdjacentHTML('beforeend',`<div class="note">⚠ ${e.symbol}: ${e.error}</div>`);
   }catch(e){ showErr('scanTable', e) } finally { busy(false) }
+}
+
+// -------------------------------------------------------------------- variants
+const noteHtml = (t)=> t ? `<div class="note" style="margin-top:10px">${escapeHtml(t)}</div>` : '';
+const signed = (v,d=2)=> (v===null||v===undefined||Number.isNaN(v)) ? '—'
+  : `${v>0?'+':''}${fmt(v,d)}`;
+
+async function runVariants(){
+  busy(true);
+  try{
+    const r = await jobRun('variants', {preset: $('variantPreset').value,
+                                        walk_forward: !!$('variantWF').checked,
+                                        timeframe: $('timeframe').value,
+                                        universe: $('universe').value});
+    renderVariants(r);
+  }catch(e){ showErr('variantsTable', e) } finally { busy(false) }
+}
+
+function renderVariants(r){
+  const rows = r.rows || [];
+  $('variantNote').textContent = `${rows.length} row(s) · ${r.n_trials} trial(s)`;
+  let h = `<div class="note" style="margin-bottom:8px">
+    <b>${escapeHtml(r.preset||'')}</b> · ${escapeHtml(r.market||'')}
+    ${escapeHtml(r.timeframe||'')} · ${escapeHtml(r.universe||'')}<br>
+    <b>${r.n_trials}</b> trials are credited to every DSR below: a variant that only wins
+    because it was searched for is penalised for the search.
+    ${r.walk_forward ? "OOS columns are the primary symbol's walk-forward result." : ''}</div>`;
+  if(!rows.length){ $('variantsTable').innerHTML = h + '<div class="mut">no rows returned</div>'; return }
+
+  // All-zero rows are a property of the sample, not a result: ORB needs an intraday
+  // session to have a range to break, and a 4h or daily frame has none. Saying so is
+  // the difference between "the rule did not trade here" and "this table is broken".
+  const traded = rows.reduce((n,x)=> n + (x.trades||0), 0);
+  if(!traded){
+    h += `<div class="warn"><b>No variant traded on this sample.</b> ORB breaks the first
+          bars of a session and exits by the close, so it needs an intraday frame with a
+          real session - try market <code>indian_equities</code>, style
+          <code>intraday</code>, timeframe <code>5m</code>. Zero rows below are a
+          statement about the sample, not about the variants.</div>`;
+  }
+
+  const wf = !!r.walk_forward;
+  h += '<table><tr><th>variant</th><th>Δ ret</th><th>ret %</th><th>Δ sharpe</th>'
+     + '<th>sharpe</th><th>DSR</th><th>Δ PF</th><th>PF</th><th>DD %</th><th>trades</th>'
+     + '<th>win</th><th>avg R</th>' + (wf ? '<th>OOS %</th><th>WF</th>' : '')
+     + '<th>what changed</th></tr>';
+  for(const x of rows){
+    const span = wf ? 13 : 11;
+    if(x.error){
+      h += `<tr><td><b>${escapeHtml(x.variant)}</b></td>
+            <td colspan="${span}" class="neg">${escapeHtml(x.error)}</td></tr>`;
+      continue;
+    }
+    const name = x.variant === 'baseline' ? '<b>baseline</b>' : escapeHtml(x.variant);
+    h += `<tr><td>${name}</td>
+      <td class="${cls(x.delta_ret_pct)}">${signed(x.delta_ret_pct)}</td>
+      <td class="${cls(x.return_pct)}">${fmt(x.return_pct,2)}</td>
+      <td class="${cls(x.delta_sharpe)}">${signed(x.delta_sharpe)}</td>
+      <td class="${cls(x.sharpe)}">${fmt(x.sharpe,2)}</td>
+      <td class="${x.dsr>=0.95?'pos':'neg'}">${fmt(x.dsr,3)}</td>
+      <td class="${cls(x.delta_pf)}">${signed(x.delta_pf)}</td>
+      <td class="${cls((x.profit_factor||0)-1)}">${fmt(x.profit_factor,2)}</td>
+      <td class="neg">${fmt(x.max_dd_pct,2)}</td>
+      <td>${x.trades==null?'—':Math.round(x.trades)}</td>
+      <td>${x.win_rate==null?'—':fmt(x.win_rate*100,1)+'%'}</td>
+      <td class="${cls(x.avg_r)}">${fmt(x.avg_r,3)}</td>`
+      + (wf ? `<td class="${cls(x.oos_return_pct)}">${fmt(x.oos_return_pct,2)}</td>
+               <td>${escapeHtml(x.wf_windows||'—')}</td>` : '')
+      + `<td class="mut">${escapeHtml(x.description||'')}</td></tr>`;
+  }
+  $('variantsTable').innerHTML = h + '</table>' + noteHtml(r.note);
+}
+
+// --------------------------------------------------------------------- options
+async function runOptions(){
+  busy(true);
+  try{
+    const r = await jobRun('options', {strategy: $('optStrategy').value,
+                                       timeframe: $('timeframe').value,
+                                       universe: $('universe').value});
+    renderOptions(r);
+  }catch(e){ showErr('optionsTable', e) } finally { busy(false) }
+}
+
+function renderOptions(r){
+  const rows = r.rows || [];
+  $('optNote').textContent = `${r.n_configs||0} config(s) · ${(r.symbols||[]).length} symbol(s)`;
+  let h = `<div class="note" style="margin-bottom:8px"><b>${escapeHtml(r.strategy||'')}</b>
+    on ${escapeHtml(r.market||'')} ${escapeHtml(r.timeframe||'')} ·
+    ${escapeHtml(r.universe||'')}</div>`;
+  if(r.source === 'synthetic'){
+    h += `<div class="warn"><b>Synthetic bars.</b> These option results describe the data
+          generator, not a market. Run the same sweep on real 5m NSE bars before reading
+          anything into a row.</div>`;
+  }
+  const a = r.assumptions || {};
+  if(Object.keys(a).length){
+    h += `<div class="note" style="margin-bottom:8px">model:
+      ${escapeHtml(a.pricing||'')} · ${escapeHtml(a.iv||'')} ·
+      premium stop ${fmt(a.premium_stop_pct,0)}% · target
+      ${a.premium_target_mult==null?'none':fmt(a.premium_target_mult,1)+'x'} ·
+      underlying stop ${a.underlying_stop?'on':'off'} ·
+      ${fmt(a.fee_bps_per_side,1)} bp fee + ${fmt(a.spread_bps_per_side,1)} bp spread
+      per side · max ${fmt(a.max_premium_pct,1)}% of equity per trade</div>`;
+  }
+  if(!rows.length){
+    h += `<div class="note">No row was produced — no symbol returned bars for this
+          configuration. This is a data outcome, not a verdict on buying options.</div>`;
+    $('optionsTable').innerHTML = h;
+    return;
+  }
+  if(!rows.reduce((n,x)=> n + (x.trades||0), 0)){
+    h += `<div class="warn"><b>No option trade was taken.</b> The underlying signals never
+          fired on this sample, so every row is an empty backtest rather than a losing
+          one. Check the strategy and timeframe before reading anything into the zeros.</div>`;
+  }
+  h += '<table><tr><th>config</th><th>delta</th><th>DTE</th><th>hold</th><th>IV ×</th>'
+     + '<th>ret %</th><th>sharpe</th><th>DSR</th><th>PF</th><th>DD %</th><th>trades</th>'
+     + '<th>win</th><th>avg R</th><th>fees</th></tr>';
+  for(const x of rows){
+    h += `<tr><td><b>${escapeHtml(x.config||'')}</b></td>
+      <td>${fmt(x.delta,2)}</td><td>${fmt(x.dte,0)}</td>
+      <td>${escapeHtml(String(x.hold_bars==null?'—':x.hold_bars))}</td>
+      <td>${fmt(x.iv_markup,2)}</td>
+      <td class="${cls(x.return_pct)}">${fmt(x.return_pct,2)}</td>
+      <td class="${cls(x.sharpe)}">${fmt(x.sharpe,2)}</td>
+      <td class="${x.dsr>=0.95?'pos':'neg'}">${fmt(x.dsr,3)}</td>
+      <td class="${cls((x.profit_factor||0)-1)}">${fmt(x.profit_factor,2)}</td>
+      <td class="neg">${fmt(x.max_dd_pct,2)}</td>
+      <td>${x.trades==null?'—':Math.round(x.trades)}</td>
+      <td>${x.win_rate==null?'—':fmt(x.win_rate*100,1)+'%'}</td>
+      <td class="${cls(x.avg_r)}">${fmt(x.avg_r,3)}</td>
+      <td class="neg">${fmt(x.fees,0)}</td></tr>`;
+  }
+  $('optionsTable').innerHTML = h + '</table>' + noteHtml(r.note);
+}
+
+// ----------------------------------------------------------------------- chain
+async function runLtp(record){
+  busy(true);
+  setStatus(record ? 'chain: snapshotting and recording' : 'chain: reading the live chain', null);
+  try{
+    const syms = ($('ltpSymbols').value || 'NIFTY').trim();
+    const dte = parseInt($('ltpMinDte').value || '0', 10) || 0;
+    const r = record
+      ? await api('/api/chain/ltp', {method:'POST', headers:{'Content-Type':'application/json'},
+                                     body: JSON.stringify({symbols: syms, min_dte: dte})})
+      : await api(`/api/chain/ltp?symbols=${encodeURIComponent(syms)}&min_dte=${dte}`);
+    renderLtp(r);
+    if(r.recorded) loadLtpPanel();
+    setStatus(`chain: ${r.n_ok}/${r.n_rows} usable${r.recorded?' · recorded':''}`, 1,
+              r.n_ok ? 'good' : 'bad');
+  }catch(e){ showErr('ltpTable', e) } finally { busy(false) }
+}
+
+function renderSuggest(rows){
+  const usable = (rows||[]).filter(x=>x && x.suggestion);
+  if(!usable.length){
+    $('ltpSuggest').innerHTML =
+      '<div class="mut">No usable chain row, so there is nothing to read.</div>';
+    return;
+  }
+  let h = '<table><tr><th>symbol</th><th>read-out</th><th>trigger</th>'
+        + '<th>invalidate</th><th>ref strike</th><th>why</th></tr>';
+  for(const x of usable){
+    const s = x.suggestion;
+    const kind = s.action==='CALL' ? 'long' : s.action==='PUT' ? 'short' : 'flat';
+    const dist = s.trigger_dist_pct==null ? '—'
+      : (s.trigger_dist_pct>0 ? '+' : '') + s.trigger_dist_pct + '%';
+    const trig = s.trigger==null ? '—' : fmt(s.trigger,2) + ' (' + dist + ')';
+    h += `<tr><td><b>${escapeHtml(x.symbol||'')}</b></td>
+      <td><span class="pill ${kind}">${escapeHtml(s.action||'WAIT')}</span>
+        <span class="mut">${escapeHtml(s.leg||'')} ${escapeHtml(s.status||'')}</span></td>
+      <td>${trig}</td><td>${fmt(s.invalidate,2)}</td><td>${fmt(s.strike,0)}</td>
+      <td class="mut">${escapeHtml(s.why||'')}</td></tr>`;
+  }
+  $('ltpSuggest').innerHTML =
+    h + '</table>' + noteHtml(usable[0].suggestion.note);
+}
+
+function renderLtp(r){
+  renderSuggest(r.rows);
+  let h = `<div class="note" style="margin-bottom:8px">${escapeHtml(r.as_of||'')} ·
+    <b>${r.n_ok}</b> of ${r.n_rows} usable · min DTE ${r.min_dte}
+    ${r.recorded ? `· recorded to <code>${escapeHtml(r.panel_path||'')}</code>
+        (${r.panel_rows} row(s), ${r.panel_days} day(s))`
+      : '· read-only, nothing written'}</div>`;
+  h += '<table><tr><th>symbol</th><th>spot</th><th>support</th><th>resistance</th>'
+     + '<th>sup state</th><th>res state</th><th>COA</th><th>EOS</th><th>EOR</th>'
+     + '<th>DTE</th><th>expiry</th><th>note</th></tr>';
+  for(const x of (r.rows||[])){
+    h += `<tr><td><b>${escapeHtml(x.symbol||'')}</b></td>
+      <td>${fmt(x.spot,2)}</td><td>${fmt(x.sup_strike,0)}</td><td>${fmt(x.res_strike,0)}</td>
+      <td>${escapeHtml(x.sup_state||'—')}</td><td>${escapeHtml(x.res_state||'—')}</td>
+      <td>${escapeHtml(x.coa_regime||'—')}</td>
+      <td>${fmt(x.eos,2)}</td><td>${fmt(x.eor,2)}</td>
+      <td>${x.dte==null?'—':x.dte}</td><td class="mut">${escapeHtml(x.expiry||'—')}</td>
+      <td class="${x.ok?'mut':'neg'}">${escapeHtml(x.error||'')}</td></tr>`;
+  }
+  $('ltpTable').innerHTML = h + '</table>' + noteHtml(r.note);
+}
+
+async function loadLtpPanel(){
+  try{
+    const r = await api('/api/chain/ltp/panel');
+    renderLtpPanel(r);
+  }catch(e){ showErr('ltpPanel', e) }
+}
+
+function renderLtpPanel(r){
+  if(!r.available){
+    $('ltpPanel').innerHTML = `<div class="note"><b>No panel yet.</b><br>
+      <span class="mut">${escapeHtml(r.detail||'')}</span><br>
+      <span class="mut">${escapeHtml(r.next_step||'')}</span></div>`;
+    return;
+  }
+  let h = `<div class="note" style="margin-bottom:8px">${escapeHtml(r.panel_path||'')}<br>
+    <b>${r.n_rows}</b> row(s) · <b>${r.n_days}</b> day(s) · ${r.n_symbols} symbol(s) ·
+    ${r.n_usable} usable (${fmt(r.coverage_pct,0)}%)<br>
+    ${escapeHtml(r.first_day||'')} → ${escapeHtml(r.latest||'')}</div>`;
+  if(r.n_days < 40){
+    h += `<div class="warn"><b>${r.n_days} day(s) recorded.</b> Nothing here can be judged
+          against forward returns yet; the honest sample for a cross-sectional test is
+          40+ sessions.</div>`;
+  }
+  const cols=[['symbol','symbol'],['spot','spot'],['sup_strike','support'],
+              ['res_strike','resistance'],['sup_state','sup state'],['res_state','res state'],
+              ['coa_regime','COA'],['suggestion','call/put'],['eos','EOS'],['eor','EOR']];
+  const day = (r.rows||[]);
+  if(day.length){
+    h += `<div class="note" style="margin:8px 0 4px"><b>${escapeHtml(r.latest)}</b></div>`
+       + '<table><tr>' + cols.map(c=>`<th>${c[1]}</th>`).join('') + '</tr>';
+    for(const x of day)
+      h += '<tr>' + cols.map(([k])=>{
+        const v = x[k];
+        if(k==='symbol') return `<td><b>${escapeHtml(v||'')}</b></td>`;
+        if(k==='suggestion'){
+          const a = (v||{}).action || '—';
+          const kind = a==='CALL' ? 'long' : a==='PUT' ? 'short' : 'flat';
+          return `<td><span class="pill ${kind}">${a}</span></td>`;
+        }
+        if(v===null||v===undefined) return '<td class="mut">—</td>';
+        if(typeof v === 'number') return `<td>${fmt(v, k==='spot'?2:0)}</td>`;
+        return `<td>${escapeHtml(v)}</td>`;
+      }).join('') + '</tr>';
+    h += '</table>';
+  }
+  const hist = (r.history||[]);
+  if(hist.length){
+    h += `<div class="note" style="margin:10px 0 4px"><b>${escapeHtml(r.focus||'')}</b>
+          — history</div><table><tr><th>date</th><th>spot</th><th>EOS</th><th>EOR</th>
+          <th>sup state</th><th>res state</th><th>COA</th></tr>`;
+    for(const x of hist)
+      h += `<tr><td>${escapeHtml(x.as_of||'')}</td><td>${fmt(x.spot,2)}</td>
+        <td>${fmt(x.eos,2)}</td><td>${fmt(x.eor,2)}</td>
+        <td>${escapeHtml(x.sup_state||'—')}</td><td>${escapeHtml(x.res_state||'—')}</td>
+        <td>${escapeHtml(x.coa_regime||'—')}</td></tr>`;
+    h += '</table>';
+  }
+  $('ltpPanel').innerHTML = h + noteHtml(r.note);
 }
 
 // ---------------------------------------------------------------------- report

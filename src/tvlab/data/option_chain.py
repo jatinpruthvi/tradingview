@@ -43,11 +43,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
+from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from ..backtest.options_sim import bs_implied_vol
 from .base import DataError
 from .nse import IST, USER_AGENT
 
@@ -280,6 +283,167 @@ def _iv(leg: Optional[Dict[str, Any]]) -> Optional[float]:
     return v if v > 0 else None
 
 
+def _top_qtys(leg: Optional[Dict[str, Any]]) -> Tuple[int, int]:
+    if not isinstance(leg, dict):
+        return 0, 0
+    try:
+        bq = int(float(leg.get("buyQuantity1") or leg.get("bidQty") or leg.get("bid_qty") or 0))
+    except (TypeError, ValueError):
+        bq = 0
+    try:
+        aq = int(float(leg.get("sellQuantity1") or leg.get("askQty") or leg.get("ask_qty") or 0))
+    except (TypeError, ValueError):
+        aq = 0
+    return bq, aq
+
+
+def _quote_prices(leg: Optional[Dict[str, Any]]) -> Tuple[float, float, float]:
+    if not isinstance(leg, dict):
+        return 0.0, 0.0, 0.0
+    try:
+        ltp = float(leg.get("lastPrice") or 0)
+    except (TypeError, ValueError):
+        ltp = 0.0
+    try:
+        bid = float(leg.get("buyPrice1") or leg.get("bidprice") or leg.get("bid") or 0)
+    except (TypeError, ValueError):
+        bid = 0.0
+    try:
+        ask = float(leg.get("sellPrice1") or leg.get("askPrice") or leg.get("ask") or 0)
+    except (TypeError, ValueError):
+        ask = 0.0
+    return ltp, bid, ask
+
+
+def leg_iv(
+    leg: Optional[Dict[str, Any]],
+    *,
+    spot: float,
+    strike: float,
+    dte: int,
+    side: int,
+    rate: float = 0.065,
+) -> Tuple[Optional[float], str]:
+    """Return implied volatility % from exchange payload or BS bisection fallback."""
+    native = _iv(leg)
+    if native is not None:
+        return native, "exchange"
+    ltp, bid, ask = _quote_prices(leg)
+    ref_px = 0.5 * (bid + ask) if (bid > 0 and ask > bid) else ltp
+    t_yrs = max(int(dte), 1) / 365.0
+    derived = bs_implied_vol(ref_px, spot, strike, t_yrs, side, rate=rate)
+    if derived is not None:
+        return round(derived * 100.0, 2), "derived"
+    return None, "missing"
+
+
+class FeedHealthState(str, Enum):
+    """Explicit classification of live option-chain data completeness."""
+
+    MARKET_CLOSED = "MARKET_CLOSED"
+    AUTHENTICATION_ERROR = "AUTHENTICATION_ERROR"
+    CHAIN_UNAVAILABLE = "CHAIN_UNAVAILABLE"
+    SCHEMA_INCOMPLETE = "SCHEMA_INCOMPLETE"
+    DEPTH_UNAVAILABLE = "DEPTH_UNAVAILABLE"
+    EXECUTABLE = "EXECUTABLE"
+
+
+@dataclass(frozen=True)
+class ChainHealthReport:
+    """Diagnostic health status for one NSE or Dhan option-chain payload."""
+
+    state: FeedHealthState
+    canonical_eligible: bool
+    derived_iv_eligible: bool
+    strikes: int
+    option_legs: int
+    tradable_quotes: int
+    iv_values: int
+    bid_ask_quantities: int
+    reasons: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        out = asdict(self)
+        out["state"] = self.state.value
+        out["reasons"] = list(self.reasons)
+        return out
+
+
+def assess_chain_health(
+    record: Optional[Dict[str, Any]],
+    *,
+    market_open: bool = True,
+    auth_error: bool = False,
+    require_depth: bool = False,
+) -> ChainHealthReport:
+    """Assess whether an option-chain payload has tradable quotes, IV, and top-book depth."""
+    if not market_open:
+        return ChainHealthReport(
+            FeedHealthState.MARKET_CLOSED, False, False, 0, 0, 0, 0, 0,
+            ("Market closed; snapshot excluded from live execution",),
+        )
+    if auth_error:
+        return ChainHealthReport(
+            FeedHealthState.AUTHENTICATION_ERROR, False, False, 0, 0, 0, 0, 0,
+            ("Option-chain authentication error",),
+        )
+    if not isinstance(record, dict) or not (record.get("data") or []):
+        return ChainHealthReport(
+            FeedHealthState.CHAIN_UNAVAILABLE, False, False, 0, 0, 0, 0, 0,
+            ("Option-chain payload unavailable or empty",),
+        )
+
+    rows = record.get("data") or []
+    legs = 0
+    tradable = 0
+    iv_vals = 0
+    qty_vals = 0
+    for row in rows:
+        for key in ("CE", "PE"):
+            leg = row.get(key)
+            if not isinstance(leg, dict) or not leg:
+                continue
+            legs += 1
+            ltp, bid, ask = _quote_prices(leg)
+            if (bid > 0 and ask > bid) or ltp > 0:
+                tradable += 1
+            if _iv(leg) is not None:
+                iv_vals += 1
+            bq, aq = _top_qtys(leg)
+            if bq > 0 and aq > 0:
+                qty_vals += 1
+
+    reasons: List[str] = []
+    if tradable == 0:
+        reasons.append("No tradable bid/ask or LTP quotes present")
+    if iv_vals == 0:
+        reasons.append("Native exchange IV absent; derived BS bisection fallback required")
+    if qty_vals == 0:
+        reasons.append("Top-of-book bid/ask quantities absent")
+
+    derived_ok = tradable > 0
+    if tradable == 0:
+        state = FeedHealthState.CHAIN_UNAVAILABLE
+    elif require_depth and qty_vals == 0:
+        state = FeedHealthState.DEPTH_UNAVAILABLE
+    elif iv_vals == 0:
+        state = FeedHealthState.SCHEMA_INCOMPLETE
+    else:
+        state = FeedHealthState.EXECUTABLE
+    canonical_ok = tradable > 0 and iv_vals > 0 and (qty_vals > 0 or not require_depth)
+    return ChainHealthReport(
+        state=state,
+        canonical_eligible=canonical_ok,
+        derived_iv_eligible=derived_ok,
+        strikes=len(rows),
+        option_legs=legs,
+        tradable_quotes=tradable,
+        iv_values=iv_vals,
+        bid_ask_quantities=qty_vals,
+        reasons=tuple(reasons),
+    )
+
+
 def _volume(leg: Optional[Dict[str, Any]]) -> int:
     try:
         return int((leg or {}).get("totalTradedVolume") or 0)
@@ -330,6 +494,96 @@ def _coa_regime(sup_state: str, res_state: str) -> str:
     if sup_state == "WTB" and res_state in ("STRONG", "WTB"):
         return "BEARISH"
     return "MIXED"
+
+
+#: The read-out states its own provenance, because a direction is easy to mistake
+#: for a prediction. Everything it uses is printed in the row next to it.
+LEG_SUGGESTION_NOTE = (
+    "A rule over the chain's own levels, not a tested edge: CALL when resistance "
+    "is shifting up and spot is above EOR, PUT when support is shifting down and "
+    "spot is below EOS, WAIT when the walls disagree or the regime is a range. "
+    "The panel this comes from has not yet been tested against forward returns."
+)
+
+
+def _finite(value: Any) -> Optional[float]:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out and out not in (float("inf"), float("-inf")) else None
+
+
+def leg_suggestion(feats: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Which leg the measured chain levels point at, where, and where it is wrong.
+
+    ``feats`` is a row from :func:`ltp_features` (or the panel it is written to).
+    ``action`` is ``CALL`` on a BULLISH regime, ``PUT`` on a BEARISH one and
+    ``WAIT`` otherwise; ``status`` says whether price has already crossed the
+    ``trigger`` (``triggered``) or still has to (``waiting``).
+
+    This is deliberately a translation of four measured fields - the COA regime,
+    EOR, EOS and the wall strike - into the sentence a trader would act on. It is
+    not a probability, and it is not wired into any ranking: EOR/EOS are the
+    chain's own expected break levels, and whether a break of them is worth
+    trading is exactly what the forward-collected panel exists to test. Read a
+    ``WAIT`` as "the levels do not agree yet", not as "nothing will happen".
+    """
+    blank: Dict[str, Any] = {
+        "action": "WAIT", "leg": None, "status": "no setup", "regime": None,
+        "strike": None, "trigger": None, "trigger_dist_pct": None,
+        "invalidate": None, "why": "", "note": LEG_SUGGESTION_NOTE,
+    }
+    if not feats:
+        return {**blank, "why": "no usable chain row"}
+
+    regime = str(feats.get("coa_regime") or "").upper()
+    spot = _finite(feats.get("spot"))
+    res_strike = _finite(feats.get("res_strike"))
+    sup_strike = _finite(feats.get("sup_strike"))
+    eor = _finite(feats.get("eor"))
+    eos = _finite(feats.get("eos"))
+    res_state = str(feats.get("res_state") or "?").upper()
+    sup_state = str(feats.get("sup_state") or "?").upper()
+
+    if regime == "BULLISH":
+        if eor is None or not spot:
+            return {**blank, "regime": regime,
+                    "why": "BULLISH walls but no EOR level to break"}
+        return {
+            "action": "CALL", "leg": "CE",
+            "status": "triggered" if spot > eor else "waiting",
+            "regime": regime, "strike": res_strike, "trigger": eor,
+            "trigger_dist_pct": round((eor / spot - 1) * 100, 2),
+            "invalidate": eos,
+            "why": f"resistance {res_state} / support {sup_state} -> {regime}; "
+                   f"call above EOR {eor:,.2f}",
+            "note": LEG_SUGGESTION_NOTE,
+        }
+    if regime == "BEARISH":
+        if eos is None or not spot:
+            return {**blank, "regime": regime,
+                    "why": "BEARISH walls but no EOS level to break"}
+        return {
+            "action": "PUT", "leg": "PE",
+            "status": "triggered" if spot < eos else "waiting",
+            "regime": regime, "strike": sup_strike, "trigger": eos,
+            "trigger_dist_pct": round((eos / spot - 1) * 100, 2),
+            "invalidate": eor,
+            "why": f"support {sup_state} / resistance {res_state} -> {regime}; "
+                   f"put below EOS {eos:,.2f}",
+            "note": LEG_SUGGESTION_NOTE,
+        }
+    if regime == "RANGE_BOUND":
+        return {**blank, "regime": regime,
+                "why": "call and put walls both hold (STRONG) - a range has no "
+                       "directional leg to buy"}
+    if regime == "MIXED":
+        return {**blank, "regime": regime,
+                "why": f"walls disagree (support {sup_state}, resistance "
+                       f"{res_state}) - no side is measured here"}
+    return {**blank, "regime": regime or None,
+            "why": f"regime {regime!r} is not one this rule reads"}
 
 
 def ltp_features(record: Dict[str, Any], band: float = DEFAULT_BAND,
@@ -416,8 +670,8 @@ def ltp_features(record: Dict[str, Any], band: float = DEFAULT_BAND,
     }
 
 
-def features(record: Dict[str, Any], band: float = DEFAULT_BAND
-             ) -> Optional[Dict[str, Any]]:
+def features(record: Dict[str, Any], band: float = DEFAULT_BAND,
+             dte: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Positioning summary from one chain response, or ``None``.
 
     ``None`` means the payload could not describe this trade: no underlying
@@ -456,11 +710,27 @@ def features(record: Dict[str, Any], band: float = DEFAULT_BAND
     put_wall, put_wall_oi = max(puts, key=lambda x: x[1]) if puts else (None, 0)
 
     atm = min(in_band, key=lambda r: abs(float(r["strikePrice"]) - spot))
-    atm_ivs = [v for v in (_iv(atm.get("CE")), _iv(atm.get("PE"))) if v]
+    atm_k = float(atm["strikePrice"])
+    eff_dte = dte if (dte is not None and dte > 0) else DEFAULT_MIN_DTE
+    atm_ivs = [
+        v for v, _src in (
+            leg_iv(atm.get("CE"), spot=spot, strike=atm_k, dte=eff_dte, side=1),
+            leg_iv(atm.get("PE"), spot=spot, strike=atm_k, dte=eff_dte, side=-1),
+        )
+        if v
+    ]
     below = [r for r in in_band if float(r["strikePrice"]) <= spot * 0.95]
     above = [r for r in in_band if float(r["strikePrice"]) >= spot * 1.05]
-    put_iv = _iv(min(below, key=lambda r: abs(float(r["strikePrice"]) - spot))["PE"]) if below else None
-    call_iv = _iv(min(above, key=lambda r: abs(float(r["strikePrice"]) - spot))["CE"]) if above else None
+    put_row = min(below, key=lambda r: abs(float(r["strikePrice"]) - spot)) if below else None
+    call_row = min(above, key=lambda r: abs(float(r["strikePrice"]) - spot)) if above else None
+    put_iv = (
+        leg_iv(put_row.get("PE"), spot=spot, strike=float(put_row["strikePrice"]), dte=eff_dte, side=-1)[0]
+        if put_row is not None else None
+    )
+    call_iv = (
+        leg_iv(call_row.get("CE"), spot=spot, strike=float(call_row["strikePrice"]), dte=eff_dte, side=1)[0]
+        if call_row is not None else None
+    )
 
     def dist(strike: Optional[float]) -> Optional[float]:
         return round((strike / spot - 1) * 100, 2) if strike else None
@@ -508,7 +778,7 @@ def snapshot_symbol(http: ChainHttp, symbol: str, *, today: Optional[date] = Non
             row["error"] = f"unparseable expiry list ({expiries[:3]})"
             return row
         row["expiry"], row["dte"] = expiry, dte
-        feats = features(chain_record(http, symbol, expiry), band=band)
+        feats = features(chain_record(http, symbol, expiry), band=band, dte=dte)
         if feats is None:
             row["error"] = "chain carried no usable positioning"
             return row

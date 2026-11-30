@@ -1,0 +1,1057 @@
+"""Live ORB + Option-Chain screener enforcing the 5 execution rules.
+
+Rules codified from live NSE 5m + Option-Chain analysis
+-------------------------------------------------------
+1. **No late chase**: when entering after the breakout bar, require
+   ``min_entry_r <= cur_r <= max_entry_r`` (default ``-0.25R .. +0.35R``).
+2. **STRONG wall proximity veto**: do not buy Calls within ``1.5%`` below a
+   ``STRONG`` Call Resistance strike, or Puts within ``1.5%`` above a
+   ``STRONG`` Put Support strike.
+3. **HTF + Index direction alignment**: option buying requires daily ``HTF_1d``
+   alignment (and rejects Puts when both stock and index daily HTF are +1,
+   or Calls when both are -1).
+4. **Option liquidity & spread floor**: require ``volume >= 3,000``,
+   ``OI >= 2,000``, and ``spread_pct <= 0.60%``.
+5. **Volatility cheapness ranking**: veto ``iv_rv_ratio > 1.05`` and rank
+   approved contracts by lowest ``iv_rv_ratio`` (cheapest vol vs RV20).
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import logging
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from ..backtest.option_costs import (
+    ChargesConfig,
+    estimate_option_rt_cost,
+    minimum_viable_stop,
+    resolve_lot_size,
+    size_option_lots,
+)
+from ..backtest.options_sim import bs_delta, bs_price, causal_session_rv, strike_for_delta
+from ..config import AppConfig
+from ..data.delivery import DeliveryFetch, fetch_delivery
+from ..data.dhan_chain import DhanChainAdapter
+from ..data.nse import IST
+from ..data.option_chain import (
+    ChainHttp,
+    _quote_prices,
+    _top_qtys,
+    assess_chain_health,
+    chain_record,
+    contract_expiries,
+    leg_iv,
+    ltp_features,
+    pick_expiry,
+)
+from ..data.store import DataStore
+from ..strategy import get
+from ..strategy.base import trend_filter
+
+log = logging.getLogger(__name__)
+
+DEFAULT_OPTION_SCAN_SYMBOLS: Tuple[str, ...] = (
+    "NIFTY",
+    "HDFCBANK", "RELIANCE", "INFY", "ICICIBANK", "AXISBANK",
+    "TCS", "SBIN", "HINDALCO", "TATASTEEL", "BAJFINANCE",
+    "M&M", "BHARTIARTL", "LT", "KOTAKBANK", "SUNPHARMA",
+)
+
+INDEX_YF_MAP: Dict[str, str] = {
+    "NIFTY": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
+    "MIDCPNIFTY": "NIFTY_MID_SELECT.NS",
+    "SENSEX": "^BSESN",
+}
+
+
+@dataclass(frozen=True)
+class OptionFilterConfig:
+    """Explicit, inspectable thresholds for the live option-buying rules."""
+
+    min_range_pct: float = 0.005
+    max_entry_tod: str = "11:30"
+    max_chase_ratio: Optional[float] = 0.50
+    stop_mode: str = "midpoint"
+    confirm_close: bool = False
+    min_entry_r: float = -0.25
+    max_entry_r: float = 0.35
+    min_strong_wall_dist_pct: float = 1.5
+    require_htf_alignment: bool = True
+    min_option_volume: int = 3_000
+    min_option_oi: int = 2_000
+    max_spread_pct: float = 0.60
+    max_iv_rv_ratio: float = 1.05
+    min_rv20_pct: Optional[float] = 11.0
+    max_rv20_pct_index: Optional[float] = 22.0
+    target_delta: float = 0.60
+    min_dte_index: int = 5
+    min_dte_stock: int = 7
+    min_dte_swing: int = 14
+    premium_stop_pct: float = 0.40
+    premium_target_mult: float = 2.0
+    max_prev_delivery_pct: Optional[float] = None
+    min_top_book_lots: float = 2.0
+    min_stop_spread_mult: float = 2.0
+    tick_size: float = 0.05
+    max_cost_pct_of_prem: float = 3.0
+    losing_time_stop_fraction: float = 0.0
+    capital: float = 100_000.0
+    risk_per_trade: float = 0.02
+    max_premium_pct: float = 0.15
+    charges: ChargesConfig = field(default_factory=ChargesConfig)
+    include_delivery: bool = True
+
+
+@dataclass(frozen=True)
+class OptionScanCandidate:
+    """One evaluated option-buying candidate with full rule audit."""
+
+    symbol: str
+    as_of_ist: str
+    spot: float
+    or_low: float
+    or_high: float
+    or_pct: float
+    action: str = "-"                  # "BUY CE" | "BUY PE" | "-"
+    orb_time: Optional[str] = None
+    breakout_level: Optional[float] = None
+    underlying_stop: Optional[float] = None
+    cur_r: Optional[float] = None
+    stopped: bool = False
+    htf_trend: int = 0
+    index_htf_trend: int = 0
+    expiry: Optional[str] = None
+    dte: Optional[int] = None
+    strike: Optional[float] = None
+    option_type: Optional[str] = None  # "CE" | "PE"
+    option_ltp: Optional[float] = None
+    bid: Optional[float] = None
+    ask: Optional[float] = None
+    spread_pct: Optional[float] = None
+    option_volume: int = 0
+    option_oi: int = 0
+    delta: Optional[float] = None
+    strike_iv: Optional[float] = None
+    atm_iv: Optional[float] = None
+    rv20: Optional[float] = None
+    iv_rv_ratio: Optional[float] = None
+    sup_strike: Optional[float] = None
+    sup_state: Optional[str] = None
+    res_strike: Optional[float] = None
+    res_state: Optional[str] = None
+    coa_regime: Optional[str] = None
+    eos: Optional[float] = None
+    eor: Optional[float] = None
+    strong_wall_dist_pct: Optional[float] = None
+    premium_stop: Optional[float] = None
+    premium_target: Optional[float] = None
+    spot_entry_low: Optional[float] = None
+    spot_entry_high: Optional[float] = None
+    opt_entry_low: Optional[float] = None
+    opt_entry_high: Optional[float] = None
+    opt_entry_limit: Optional[float] = None
+    entry_prem_stop: Optional[float] = None
+    entry_prem_target: Optional[float] = None
+    prev_delivery_pct: Optional[float] = None
+    delivery_quantile: Optional[float] = None
+    lot_size: Optional[int] = None
+    bid_qty: int = 0
+    ask_qty: int = 0
+    top_book_lots: Optional[float] = None
+    est_rt_cost_inr: Optional[float] = None
+    cost_pct_of_prem: Optional[float] = None
+    recommended_lots: Optional[int] = None
+    viable_stop_points: Optional[float] = None
+    losing_time_stop_ist: Optional[str] = None
+    iv_source: Optional[str] = None
+    feed_health: Optional[str] = None
+    setup: str = "ORB"
+    approved: bool = False
+    vetoes: Tuple[str, ...] = field(default_factory=tuple)
+    score: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["vetoes"] = list(self.vetoes)
+        return d
+
+
+def _round_tick(price: float, tick: float = 0.05) -> float:
+    t = max(float(tick), 1e-4)
+    return round(max(t, round(float(price) / t) * t), 2)
+
+
+def _compute_entry_exit_plan(
+    *,
+    spot: float,
+    side: int,
+    breakout_level: Optional[float],
+    underlying_stop: Optional[float],
+    cur_r: Optional[float],
+    opt_ltp: Optional[float],
+    bid: Optional[float],
+    ask: Optional[float],
+    strike: Optional[float],
+    dte: Optional[int],
+    vol_pct: Optional[float],
+    delta: Optional[float],
+    cfg: OptionFilterConfig,
+) -> Dict[str, Optional[float]]:
+    """Compute exact spot & option limit entry zone and limit-anchored exit prices."""
+    blank: Dict[str, Optional[float]] = {
+        "spot_entry_low": None, "spot_entry_high": None,
+        "opt_entry_low": None, "opt_entry_high": None,
+        "opt_entry_limit": None, "entry_prem_stop": None, "entry_prem_target": None,
+    }
+    if side not in (1, -1) or breakout_level is None or underlying_stop is None:
+        return blank
+    risk = abs(float(breakout_level) - float(underlying_stop))
+    if risk <= 0:
+        return blank
+
+    spot_0r = float(breakout_level)
+    spot_maxr = float(breakout_level) + side * cfg.max_entry_r * risk
+    spot_low = round(min(spot_0r, spot_maxr), 2)
+    spot_high = round(max(spot_0r, spot_maxr), 2)
+
+    if not opt_ltp or float(opt_ltp) <= 0:
+        return {**blank, "spot_entry_low": spot_low, "spot_entry_high": spot_high}
+
+    ltp_f = float(opt_ltp)
+    tick = cfg.tick_size
+    t_yrs = max(int(dte or 5), 1) / 365.0
+    vol_frac = (float(vol_pct) / 100.0) if (vol_pct and float(vol_pct) > 0) else 0.0
+
+    def _opt_at_spot(target_spot: float) -> float:
+        if strike and strike > 0 and vol_frac > 0 and spot > 0:
+            bs_now = bs_price(spot, float(strike), t_yrs, vol_frac, side)
+            bs_tgt = bs_price(target_spot, float(strike), t_yrs, vol_frac, side)
+            return _round_tick(max(tick, ltp_f + (bs_tgt - bs_now)), tick)
+        d_est = float(delta) if delta is not None else (0.60 * side)
+        return _round_tick(max(tick, ltp_f + d_est * (target_spot - spot)), tick)
+
+    p0 = _opt_at_spot(spot_0r)
+    pmax = _opt_at_spot(spot_maxr)
+    opt_low = min(p0, pmax)
+    opt_high = max(p0, pmax)
+
+    is_extended = cur_r is not None and np.isfinite(cur_r) and cur_r > cfg.max_entry_r
+    if is_extended:
+        entry_limit = opt_high
+    elif bid and ask and float(ask) > float(bid) > 0:
+        mid_plus = _round_tick(0.5 * (float(bid) + float(ask)) + tick, tick)
+        entry_limit = _round_tick(min(float(ask), max(float(bid), mid_plus)), tick)
+    else:
+        entry_limit = _round_tick(ltp_f, tick)
+
+    return {
+        "spot_entry_low": spot_low,
+        "spot_entry_high": spot_high,
+        "opt_entry_low": opt_low,
+        "opt_entry_high": opt_high,
+        "opt_entry_limit": entry_limit,
+        "entry_prem_stop": _round_tick(entry_limit * (1.0 - cfg.premium_stop_pct), tick),
+        "entry_prem_target": _round_tick(entry_limit * cfg.premium_target_mult, tick),
+    }
+
+
+def _losing_time_stop_hhmm(as_of_ist: str, fraction: float, exit_tod: str = "15:25") -> Optional[str]:
+    if fraction <= 0:
+        return None
+    try:
+        eh, em = map(int, as_of_ist.split(":")[:2])
+        xh, xm = map(int, exit_tod.split(":")[:2])
+    except (TypeError, ValueError):
+        return None
+    e_min = eh * 60 + em
+    x_min = xh * 60 + xm
+    if e_min >= x_min:
+        return None
+    cut_min = e_min + max(1, int(round((x_min - e_min) * float(fraction))))
+    cut_min = min(cut_min, x_min)
+    return f"{cut_min // 60:02d}:{cut_min % 60:02d}"
+
+
+def _prev_delivery_stats(
+    symbol: str,
+    as_of_date: date,
+    daily_df: pd.DataFrame,
+    *,
+    use_cache: bool,
+    include_delivery: bool,
+    fetch: Optional[DeliveryFetch] = None,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Return strictly causal prior-session ``(delivery_pct, trailing_quantile)``."""
+    if not include_delivery or symbol == "NIFTY":
+        return None, None
+
+    ser: Optional[pd.Series] = None
+    if "_delivery_pct" in daily_df.columns and isinstance(daily_df.index, pd.DatetimeIndex):
+        idx = daily_df.index.tz_convert(IST).tz_localize(None) if daily_df.index.tz is not None else daily_df.index
+        s_raw = pd.Series(pd.to_numeric(daily_df["_delivery_pct"], errors="coerce").to_numpy(), index=idx.normalize())
+        ser = s_raw.groupby(level=0).last().sort_index()
+    elif not use_cache:
+        try:
+            deliv_df = fetch_delivery(
+                symbol,
+                as_of_date - timedelta(days=90),
+                as_of_date - timedelta(days=1),
+                fetch=fetch,
+            )
+            if not deliv_df.empty:
+                ser = pd.to_numeric(deliv_df["delivery_pct"], errors="coerce").dropna().sort_index()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("%s delivery fetch skipped (%s)", symbol, exc)
+
+    if ser is None or ser.empty:
+        return None, None
+    prior = ser[ser.index.date < as_of_date].dropna()
+    if prior.empty:
+        return None, None
+    last_val = float(prior.iloc[-1])
+    tail = prior.iloc[-60:]
+    q = round(float((tail <= last_val).mean()), 2) if len(tail) >= 5 else None
+    return round(last_val, 2), q
+
+
+def pick_option_contract(
+    record: Dict[str, Any],
+    spot: float,
+    dte: int,
+    rv20_frac: float,
+    side: int,
+    target_delta: float = 0.60,
+    rate: float = 0.065,
+    symbol: str = "",
+    lot_map: Optional[Mapping[str, int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Select the listed CE/PE strike closest to ``target_delta`` from a chain."""
+    rows = record.get("data") or []
+    if not rows or spot <= 0:
+        return None
+
+    t_yrs = max(int(dte), 1) / 365.0
+    leg_key = "CE" if side > 0 else "PE"
+    atm_row = min(rows, key=lambda r: abs(float(r.get("strikePrice") or 0) - spot))
+    atm_k = float(atm_row.get("strikePrice") or spot)
+    atm_ivs: List[float] = []
+    atm_sources: List[str] = []
+    for k_side, s_sign in (("CE", 1), ("PE", -1)):
+        v, src = leg_iv(atm_row.get(k_side), spot=spot, strike=atm_k, dte=max(int(dte), 1), side=s_sign, rate=rate)
+        if v:
+            atm_ivs.append(v)
+            atm_sources.append(src)
+    atm_iv_pct = float(np.mean(atm_ivs)) if atm_ivs else None
+    vol = (atm_iv_pct / 100.0) if atm_iv_pct else max(rv20_frac, 0.10)
+    ideal_k = strike_for_delta(spot, t_yrs, vol, target_delta, side, rate=rate)
+
+    candidates = []
+    for r in rows:
+        k = float(r.get("strikePrice") or 0)
+        leg = r.get(leg_key) or {}
+        ltp, _, _ = _quote_prices(leg)
+        oi = int(leg.get("openInterest") or 0)
+        vol_t = int(leg.get("totalTradedVolume") or 0)
+        if k > 0 and ltp > 0:
+            candidates.append((abs(k - ideal_k), k, leg, ltp, oi, vol_t))
+    if not candidates:
+        return None
+
+    _, strike, leg, ltp, oi, vol_t = min(candidates, key=lambda x: x[0])
+    iv_leg, leg_src = leg_iv(leg, spot=spot, strike=strike, dte=max(int(dte), 1), side=side, rate=rate)
+    if iv_leg is None:
+        iv_leg = atm_iv_pct or (rv20_frac * 100.0)
+        leg_src = "exchange" if ("exchange" in atm_sources) else ("derived" if atm_iv_pct else "rv_fallback")
+    elif "exchange" in atm_sources:
+        leg_src = "exchange"
+    delta_est = bs_delta(spot, strike, t_yrs, iv_leg / 100.0, side, rate=rate)
+    _, bid, ask = _quote_prices(leg)
+    bid_qty, ask_qty = _top_qtys(leg)
+    spread_pct = ((ask - bid) / ltp * 100.0) if (bid > 0 and ask > bid and ltp > 0) else None
+    lot_size = resolve_lot_size(symbol, record=record, leg=leg, lot_map=lot_map)
+    top_lots = (
+        round(min(bid_qty / lot_size, ask_qty / lot_size), 2)
+        if (lot_size and lot_size > 0 and bid_qty > 0 and ask_qty > 0)
+        else None
+    )
+    return {
+        "option_type": leg_key,
+        "strike": strike,
+        "ltp": round(ltp, 2),
+        "bid": round(bid, 2) if bid > 0 else None,
+        "ask": round(ask, 2) if ask > 0 else None,
+        "spread_pct": round(spread_pct, 2) if spread_pct is not None else None,
+        "oi": oi,
+        "volume": vol_t,
+        "strike_iv": round(iv_leg, 2),
+        "atm_iv": round(atm_iv_pct, 2) if atm_iv_pct is not None else None,
+        "iv_source": leg_src,
+        "delta": round(delta_est, 2),
+        "lot_size": lot_size,
+        "bid_qty": bid_qty,
+        "ask_qty": ask_qty,
+        "top_book_lots": top_lots,
+    }
+
+
+def evaluate_option_candidate(
+    *,
+    symbol: str,
+    as_of_ist: str,
+    spot: float,
+    or_low: float,
+    or_high: float,
+    side: int,
+    orb_time: Optional[str],
+    breakout_level: Optional[float],
+    underlying_stop: Optional[float],
+    cur_r: Optional[float],
+    stopped: bool,
+    htf_trend: int,
+    index_htf_trend: int,
+    rv20_pct: float,
+    expiry: Optional[str] = None,
+    dte: Optional[int] = None,
+    option: Optional[Dict[str, Any]] = None,
+    ltp: Optional[Dict[str, Any]] = None,
+    rules: Optional[OptionFilterConfig] = None,
+    prev_delivery_pct: Optional[float] = None,
+    delivery_quantile: Optional[float] = None,
+    feed_health: Optional[str] = None,
+    setup: str = "ORB",
+    chain_skipped: bool = False,
+) -> OptionScanCandidate:
+    """Apply all live-execution rules to one candidate and score it."""
+    cfg = rules or OptionFilterConfig()
+    is_index = symbol.upper() in INDEX_YF_MAP
+    rmid = 0.5 * (or_high + or_low)
+    or_pct = round((or_high - or_low) / rmid * 100.0, 2) if rmid > 0 else 0.0
+    action = "BUY CE" if side > 0 else ("BUY PE" if side < 0 else "-")
+    vetoes: List[str] = []
+
+    if side == 0 or orb_time is None:
+        vetoes.append("no_orb_signal" if setup == "ORB" else f"no_{setup.lower()}_signal")
+    elif stopped:
+        vetoes.append("orb_stopped" if setup == "ORB" else f"{setup.lower()}_stopped")
+
+    # Rule 5b: Causal volatility regime gate
+    if side != 0 and np.isfinite(rv20_pct):
+        if cfg.min_rv20_pct is not None and rv20_pct < cfg.min_rv20_pct:
+            vetoes.append(f"low_rv20({rv20_pct:.1f}%<{cfg.min_rv20_pct:.1f}%)")
+        if is_index and cfg.max_rv20_pct_index is not None and rv20_pct > cfg.max_rv20_pct_index:
+            vetoes.append(f"high_idx_rv20({rv20_pct:.1f}%>{cfg.max_rv20_pct_index:.1f}%)")
+
+    # Rule 1: Extension / chase guard
+    if side != 0 and cur_r is not None and np.isfinite(cur_r):
+        if cur_r > cfg.max_entry_r:
+            vetoes.append(f"extended_entry({cur_r:+.2f}R>{cfg.max_entry_r:+.2f}R)")
+        elif cur_r < cfg.min_entry_r:
+            vetoes.append(f"failing_entry({cur_r:+.2f}R<{cfg.min_entry_r:+.2f}R)")
+
+    # Rule 3: Daily HTF + Index HTF alignment
+    if side != 0 and cfg.require_htf_alignment:
+        if htf_trend != side:
+            vetoes.append(f"htf_mismatch(htf={htf_trend:+d})")
+        if index_htf_trend != 0 and index_htf_trend != side:
+            vetoes.append(f"counter_index_htf(idx={index_htf_trend:+d})")
+
+    # Rule 6: Causal yesterday delivery % range-expansion gate
+    if (
+        side != 0
+        and cfg.max_prev_delivery_pct is not None
+        and prev_delivery_pct is not None
+        and np.isfinite(prev_delivery_pct)
+        and prev_delivery_pct > cfg.max_prev_delivery_pct
+    ):
+        vetoes.append(f"high_prev_delivery({prev_delivery_pct:.1f}%>{cfg.max_prev_delivery_pct:.1f}%)")
+
+    # Rule 2: LTP STRONG wall proximity veto
+    ltp = ltp or {}
+    sup_k = ltp.get("sup_strike")
+    sup_st = ltp.get("sup_state")
+    res_k = ltp.get("res_strike")
+    res_st = ltp.get("res_state")
+    strong_dist: Optional[float] = None
+    if side > 0 and res_k and res_st == "STRONG" and spot > 0:
+        strong_dist = round((float(res_k) - spot) / spot * 100.0, 2)
+        if strong_dist < cfg.min_strong_wall_dist_pct:
+            vetoes.append(f"strong_call_wall_near({strong_dist:.2f}%<{cfg.min_strong_wall_dist_pct:.1f}%)")
+    elif side < 0 and sup_k and sup_st == "STRONG" and spot > 0:
+        strong_dist = round((spot - float(sup_k)) / spot * 100.0, 2)
+        if strong_dist < cfg.min_strong_wall_dist_pct:
+            vetoes.append(f"strong_put_wall_near({strong_dist:.2f}%<{cfg.min_strong_wall_dist_pct:.1f}%)")
+
+    # Rule 4 & 5: Option liquidity, spread, top-book depth, stop viability, cost, & IV/RV20
+    opt = option or {}
+    opt_ltp = opt.get("ltp")
+    opt_vol = int(opt.get("volume") or 0)
+    opt_oi = int(opt.get("oi") or 0)
+    spread = opt.get("spread_pct")
+    atm_iv = opt.get("atm_iv")
+    bid = opt.get("bid")
+    ask = opt.get("ask")
+    lot_size = opt.get("lot_size")
+    bid_qty = int(opt.get("bid_qty") or 0)
+    ask_qty = int(opt.get("ask_qty") or 0)
+    top_book_lots = opt.get("top_book_lots")
+    if top_book_lots is None and lot_size and lot_size > 0 and bid_qty > 0 and ask_qty > 0:
+        top_book_lots = round(min(bid_qty / lot_size, ask_qty / lot_size), 2)
+    iv_rv = round(float(atm_iv) / rv20_pct, 2) if (atm_iv and rv20_pct > 0) else None
+
+    viable_stop_pts: Optional[float] = None
+    est_rt_cost_inr: Optional[float] = None
+    cost_pct_of_prem: Optional[float] = None
+    rec_lots: Optional[int] = None
+
+    if not option:
+        if side != 0 and not (chain_skipped and vetoes):
+            vetoes.append("no_option_quote")
+    else:
+        if opt_vol < cfg.min_option_volume:
+            vetoes.append(f"low_option_volume({opt_vol}<{cfg.min_option_volume})")
+        if opt_oi < cfg.min_option_oi:
+            vetoes.append(f"low_option_oi({opt_oi}<{cfg.min_option_oi})")
+        if spread is not None and float(spread) > cfg.max_spread_pct:
+            vetoes.append(f"wide_option_spread({spread:.2f}%>{cfg.max_spread_pct:.2f}%)")
+        if iv_rv is not None and iv_rv > cfg.max_iv_rv_ratio:
+            vetoes.append(f"iv_too_rich(iv_rv={iv_rv:.2f}>{cfg.max_iv_rv_ratio:.2f})")
+
+        # Rule 4b: Top-book depth floor
+        if top_book_lots is not None and top_book_lots < cfg.min_top_book_lots:
+            vetoes.append(f"thin_top_book({top_book_lots:.1f}<{cfg.min_top_book_lots:.1f}lots)")
+
+        # Rule 4c: Stop must clear 2 * spread + 2 * tick noise
+        spread_pts = (float(ask) - float(bid)) if (bid and ask and float(ask) > float(bid)) else 0.0
+        if opt_ltp and float(opt_ltp) > 0:
+            viable_stop_pts = round(max(cfg.min_stop_spread_mult * spread_pts + 2.0 * cfg.tick_size, 0.0), 2)
+            hard_stop_pts = float(opt_ltp) * cfg.premium_stop_pct
+            if spread_pts > 0 and hard_stop_pts < viable_stop_pts:
+                vetoes.append(f"stop_inside_spread({hard_stop_pts:.2f}<{viable_stop_pts:.2f})")
+
+        # Rule 4d: Statutory rupee cost drag & lot sizing
+        if lot_size and lot_size > 0 and opt_ltp and float(opt_ltp) > 0:
+            ls_res = size_option_lots(
+                equity=cfg.capital,
+                entry_premium=float(opt_ltp),
+                premium_stop_pct=cfg.premium_stop_pct,
+                max_premium_pct=cfg.max_premium_pct,
+                risk_per_trade=cfg.risk_per_trade,
+                lot_size=int(lot_size),
+                spread_points=spread_pts,
+                tick_size=cfg.tick_size,
+                charges=cfg.charges,
+            )
+            rec_lots = ls_res.lots
+            est_rt_cost_inr = round(ls_res.est_rt_cost_inr, 2)
+            cost_pct_of_prem = round(ls_res.cost_pct_of_prem, 2)
+            if ls_res.cost_pct_of_prem > cfg.max_cost_pct_of_prem:
+                vetoes.append(f"excessive_cost_drag({ls_res.cost_pct_of_prem:.2f}%>{cfg.max_cost_pct_of_prem:.1f}%)")
+        elif opt_ltp and float(opt_ltp) > 0:
+            bd, pct = estimate_option_rt_cost(float(opt_ltp), float(opt_ltp), 1, charges=cfg.charges)
+            est_rt_cost_inr = round(bd.total, 2)
+            cost_pct_of_prem = None
+
+    approved = len(vetoes) == 0
+    prem_stop = round(float(opt_ltp) * (1.0 - cfg.premium_stop_pct), 2) if opt_ltp else None
+    prem_tgt = round(float(opt_ltp) * cfg.premium_target_mult, 2) if opt_ltp else None
+    losing_ts = _losing_time_stop_hhmm(as_of_ist, cfg.losing_time_stop_fraction) if side != 0 else None
+    plan = _compute_entry_exit_plan(
+        spot=spot,
+        side=side,
+        breakout_level=breakout_level,
+        underlying_stop=underlying_stop,
+        cur_r=cur_r,
+        opt_ltp=opt_ltp,
+        bid=bid,
+        ask=ask,
+        strike=opt.get("strike"),
+        dte=dte,
+        vol_pct=opt.get("strike_iv") or atm_iv or rv20_pct,
+        delta=opt.get("delta"),
+        cfg=cfg,
+    )
+
+    # Score approved setups higher, ranking by deepest IV/RV discount + entry discipline
+    if approved and iv_rv is not None:
+        r_pen = abs(float(cur_r or 0.0))
+        score = round(max(0.0, 2.0 - iv_rv) * 100.0 - r_pen * 10.0 + np.log1p(opt_vol), 3)
+    elif approved:
+        score = round(50.0 + np.log1p(opt_vol), 3)
+    else:
+        score = round(-float(len(vetoes)), 3)
+
+    return OptionScanCandidate(
+        symbol=symbol,
+        as_of_ist=as_of_ist,
+        spot=round(spot, 2),
+        or_low=round(or_low, 2),
+        or_high=round(or_high, 2),
+        or_pct=or_pct,
+        action=action,
+        orb_time=orb_time,
+        breakout_level=round(breakout_level, 2) if breakout_level is not None else None,
+        underlying_stop=round(underlying_stop, 2) if underlying_stop is not None else None,
+        cur_r=round(cur_r, 2) if cur_r is not None else None,
+        stopped=stopped,
+        htf_trend=htf_trend,
+        index_htf_trend=index_htf_trend,
+        expiry=expiry,
+        dte=dte,
+        strike=opt.get("strike"),
+        option_type=opt.get("option_type"),
+        option_ltp=opt_ltp,
+        bid=bid,
+        ask=ask,
+        spread_pct=spread,
+        option_volume=opt_vol,
+        option_oi=opt_oi,
+        delta=opt.get("delta"),
+        strike_iv=opt.get("strike_iv"),
+        atm_iv=atm_iv,
+        rv20=round(rv20_pct, 2),
+        iv_rv_ratio=iv_rv,
+        sup_strike=sup_k,
+        sup_state=sup_st,
+        res_strike=res_k,
+        res_state=res_st,
+        coa_regime=ltp.get("coa_regime"),
+        eos=ltp.get("eos"),
+        eor=ltp.get("eor"),
+        strong_wall_dist_pct=strong_dist,
+        premium_stop=prem_stop,
+        premium_target=prem_tgt,
+        spot_entry_low=plan["spot_entry_low"],
+        spot_entry_high=plan["spot_entry_high"],
+        opt_entry_low=plan["opt_entry_low"],
+        opt_entry_high=plan["opt_entry_high"],
+        opt_entry_limit=plan["opt_entry_limit"],
+        entry_prem_stop=plan["entry_prem_stop"],
+        entry_prem_target=plan["entry_prem_target"],
+        prev_delivery_pct=prev_delivery_pct,
+        delivery_quantile=delivery_quantile,
+        lot_size=lot_size,
+        bid_qty=bid_qty,
+        ask_qty=ask_qty,
+        top_book_lots=top_book_lots,
+        est_rt_cost_inr=est_rt_cost_inr,
+        cost_pct_of_prem=cost_pct_of_prem,
+        recommended_lots=rec_lots,
+        viable_stop_points=viable_stop_pts,
+        losing_time_stop_ist=losing_ts,
+        iv_source=opt.get("iv_source"),
+        feed_health=feed_health,
+        setup=setup,
+        approved=approved,
+        vetoes=tuple(vetoes),
+        score=score,
+    )
+
+
+def rank_option_candidates(candidates: Sequence[OptionScanCandidate]) -> List[OptionScanCandidate]:
+    """Sort approved picks first by lowest ``iv_rv_ratio`` and highest liquidity."""
+    return sorted(
+        candidates,
+        key=lambda c: (
+            0 if c.approved else 1,
+            c.iv_rv_ratio if c.iv_rv_ratio is not None else 9.99,
+            abs(c.cur_r) if c.cur_r is not None else 9.99,
+            -c.option_volume,
+            c.symbol,
+        ),
+    )
+
+
+def _fetch_chain_with_fallback(
+    sym: str,
+    *,
+    as_of_date: date,
+    min_dte: int,
+    http: ChainHttp,
+    dhan_client: Optional[DhanChainAdapter],
+    chain_source: str,
+) -> Tuple[Optional[str], Optional[int], Optional[Dict[str, Any]]]:
+    """Fetch option-chain expiry & record from NSE or Dhan with ``auto`` fallback."""
+    src_mode = chain_source.lower().strip()
+    if src_mode in ("nse", "auto"):
+        try:
+            exps = contract_expiries(http, sym)
+            expiry, dte = pick_expiry(exps, today=as_of_date, min_dte=min_dte)
+            if expiry:
+                rec = None
+                for attempt in range(2):
+                    try:
+                        rec = chain_record(http, sym, expiry)
+                        break
+                    except Exception:
+                        if attempt == 0:
+                            import time
+                            time.sleep(0.35)
+                if rec:
+                    return expiry, dte, rec
+        except Exception as exc:  # noqa: BLE001
+            log.debug("%s NSE chain failed (%s)", sym, exc)
+            if src_mode == "nse":
+                return None, None, None
+
+    if src_mode in ("dhan", "auto") and dhan_client is not None and dhan_client.configured:
+        try:
+            exps = dhan_client.expiries_for_symbol(sym)
+            expiry, dte = pick_expiry(exps, today=as_of_date, min_dte=min_dte)
+            if expiry:
+                rec = dhan_client.chain_record_for_symbol(sym, expiry)
+                return expiry, dte, rec
+        except Exception as exc:  # noqa: BLE001
+            log.debug("%s Dhan chain failed (%s)", sym, exc)
+
+    return None, None, None
+
+
+def _extract_today_signal(
+    sig_df: pd.DataFrame,
+    dft: pd.DataFrame,
+    today_mask: np.ndarray,
+    idx_ist: pd.DatetimeIndex,
+    last: float,
+    rlo: float,
+    rhi: float,
+    setup_name: str,
+) -> Tuple[int, Optional[str], Optional[float], Optional[float], Optional[float], bool]:
+    """Extract today's signal side, entry time, trigger/stop levels, current R, and stop status."""
+    t_sig = sig_df[today_mask]
+    nz = np.flatnonzero(t_sig["signal"].to_numpy() != 0)
+    if len(nz) == 0:
+        return 0, None, None, None, None, False
+    k = int(nz[0])
+    side = int(np.sign(t_sig["signal"].iloc[k]))
+    sig_time = idx_ist[today_mask][k].strftime("%H:%M")
+    brk_lvl = (rhi if side > 0 else rlo) if setup_name == "ORB" else float(dft["close"].iloc[k])
+    und_stop = float(t_sig["stop"].iloc[k])
+    post = dft.iloc[k + 1 :]
+    stopped = False
+    if not post.empty and np.isfinite(und_stop):
+        stopped = bool((post["low"] <= und_stop).any()) if side > 0 else bool((post["high"] >= und_stop).any())
+    risk = abs(brk_lvl - und_stop) if np.isfinite(und_stop) else 0.0
+    cur_r = None
+    if risk > 0:
+        cur_r = ((last - brk_lvl) / risk) if side > 0 else ((brk_lvl - last) / risk)
+    return side, sig_time, brk_lvl, und_stop, cur_r, stopped
+
+
+def select_active_fo_symbols(
+    cfg: AppConfig,
+    top_n: int = 40,
+    *,
+    store: Optional[DataStore] = None,
+    nse_source: Any = None,
+) -> List[str]:
+    """Select ``NIFTY`` plus top ``top_n`` liquid NSE F&O stocks by traded value.
+
+    Uses a single ``market_watch('SECURITIES IN F&O')`` call and gracefully
+    falls back to :data:`DEFAULT_OPTION_SCAN_SYMBOLS` if offline or blocked.
+    """
+    if top_n <= 0:
+        return list(DEFAULT_OPTION_SCAN_SYMBOLS)
+    try:
+        src = nse_source
+        if src is None:
+            st = store or DataStore(cfg)
+            src = st.source("nse")
+        rows = src.market_watch("SECURITIES IN F&O")
+        ranked = sorted(
+            [
+                r for r in (rows or [])
+                if r.get("symbol") and str(r.get("series") or "EQ").upper() in ("EQ", "")
+            ],
+            key=lambda r: float(r.get("totalTradedValue") or 0.0),
+            reverse=True,
+        )
+        out: List[str] = ["NIFTY"]
+        seen = {"NIFTY"}
+        for r in ranked:
+            s = str(r["symbol"]).replace(".NS", "").upper().strip()
+            if not s or s in seen:
+                continue
+            seen.add(s)
+            out.append(s)
+            if len(out) >= 1 + int(top_n):
+                break
+        if len(out) > 1:
+            return out
+    except Exception as exc:  # noqa: BLE001
+        log.debug("active F&O list fallback (%s); using default symbols", exc)
+    return list(DEFAULT_OPTION_SCAN_SYMBOLS)
+
+
+def _should_fetch_chain(
+    *,
+    side: int,
+    stopped: bool,
+    htf_trend: int,
+    index_htf_trend: int,
+    rv20_pct: float,
+    cur_r: Optional[float],
+    is_idx: bool,
+    rules: OptionFilterConfig,
+) -> bool:
+    """True only when spot/trend/RV pass so Stage-2 skips dead NSE chain calls."""
+    if side == 0 or stopped:
+        return False
+    if rules.require_htf_alignment:
+        if htf_trend != side:
+            return False
+        if index_htf_trend != 0 and index_htf_trend != side:
+            return False
+    if np.isfinite(rv20_pct):
+        if rules.min_rv20_pct is not None and rv20_pct < rules.min_rv20_pct:
+            return False
+        if is_idx and rules.max_rv20_pct_index is not None and rv20_pct > rules.max_rv20_pct_index:
+            return False
+    if cur_r is not None and np.isfinite(cur_r):
+        if cur_r < rules.min_entry_r:
+            return False
+        if cur_r > max(rules.max_entry_r + 1.0, 1.5):
+            return False
+    return True
+
+
+def _stage1_scan_symbol(
+    sym: str,
+    *,
+    store: DataStore,
+    strat_orb: Any,
+    strat_don: Any,
+    engine: str,
+    source: Optional[str],
+    use_cache: bool,
+    rules: OptionFilterConfig,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Stage 1: load 5m/1d bars and evaluate spot ORB/Donchian/HTF/RV without option-chain I/O."""
+    is_idx = sym in INDEX_YF_MAP
+    yf_sym = INDEX_YF_MAP.get(sym, f"{sym}.NS")
+    bar_src = source or ("yahoo_chart" if is_idx else "nse")
+    min_dte = rules.min_dte_index if is_idx else rules.min_dte_stock
+    try:
+        df5 = store.ohlcv(yf_sym, "5m", use_cache=use_cache, source=bar_src)
+        df1d = store.ohlcv(yf_sym, "1d", use_cache=use_cache, source=bar_src)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{type(exc).__name__}: {exc}"
+
+    idx_ist = df5.index.tz_convert(IST) if df5.index.tz is not None else df5.index
+    latest_day = idx_ist.normalize().max()
+    today_mask = idx_ist.normalize() == latest_day
+    dft = df5[today_mask]
+    if len(dft) < 4:
+        return None, "fewer than 4 bars in latest session"
+
+    rhi = float(dft["high"].iloc[:3].max())
+    rlo = float(dft["low"].iloc[:3].min())
+    last = float(dft["close"].iloc[-1])
+    as_of_ist = idx_ist[today_mask][-1].strftime("%H:%M")
+
+    rv_arr = causal_session_rv(df5, window_sessions=20)
+    rv20_pct = float(rv_arr[-1] * 100.0)
+    htf = int(trend_filter(df5, df1d, 50, 14, 18.0, mode="ema_slope", slope_lookback=5).iloc[-1])
+
+    setups: List[Tuple[str, int, int, Optional[str], Optional[float], Optional[float], Optional[float], bool]] = []
+    specs: List[Tuple[str, pd.DataFrame, int]] = []
+    if engine in ("orb", "both"):
+        specs.append(("ORB", strat_orb.signals(df5, df1d), min_dte))
+    if strat_don is not None and (engine == "donchian" or is_idx):
+        specs.append(("DONCHIAN", strat_don.signals(df5, df1d), max(min_dte, rules.min_dte_swing)))
+
+    for setup_name, sig_df, setup_dte in specs:
+        side, orb_time, brk_lvl, und_stop, cur_r, stopped = _extract_today_signal(
+            sig_df, dft, today_mask, idx_ist, last, rlo, rhi, setup_name,
+        )
+        if engine == "both" and setup_name == "DONCHIAN" and side == 0:
+            continue
+        setups.append((setup_name, setup_dte, side, orb_time, brk_lvl, und_stop, cur_r, stopped))
+
+    return {
+        "symbol": sym,
+        "is_idx": is_idx,
+        "df1d": df1d,
+        "rlo": rlo,
+        "rhi": rhi,
+        "last": last,
+        "as_of_ist": as_of_ist,
+        "rv20_pct": rv20_pct,
+        "htf": htf,
+        "setups": setups,
+    }, None
+
+
+def scan_live_options(
+    cfg: AppConfig,
+    symbols: Optional[Sequence[str]] = None,
+    *,
+    store: Optional[DataStore] = None,
+    http: Optional[ChainHttp] = None,
+    rules: Optional[OptionFilterConfig] = None,
+    source: Optional[str] = None,
+    today: Optional[date] = None,
+    use_cache: bool = False,
+    chain_source: str = "auto",
+    dhan_client: Optional[DhanChainAdapter] = None,
+    lot_map: Optional[Mapping[str, int]] = None,
+    delivery_fetch: Optional[DeliveryFetch] = None,
+    signal_engine: str = "orb",
+    top_fo: int = 0,
+    nse_source: Any = None,
+    max_workers: int = 6,
+) -> Tuple[List[OptionScanCandidate], Dict[str, str]]:
+    """Run the 2-stage ORB/Donchian + Option-Chain screener across NSE/index symbols."""
+    rules = rules or OptionFilterConfig()
+    store = store or DataStore(cfg)
+    http = http or ChainHttp()
+    dhan = dhan_client if dhan_client is not None else (
+        DhanChainAdapter() if chain_source.lower() in ("dhan", "auto") else None
+    )
+    as_of_date = today or datetime.now(IST).date()
+    engine = signal_engine.lower().strip()
+
+    if symbols:
+        raw_syms = [str(s).replace(".NS", "").upper() for s in symbols]
+    elif top_fo > 0 and not use_cache:
+        raw_syms = select_active_fo_symbols(cfg, top_n=top_fo, store=store, nse_source=nse_source)
+    else:
+        raw_syms = list(DEFAULT_OPTION_SCAN_SYMBOLS)
+
+    strat_params: Dict[str, Any] = {
+        "session_tz": "Asia/Kolkata",
+        "exit_tod": "15:25",
+        "min_range_pct": rules.min_range_pct,
+        "max_entry_tod": rules.max_entry_tod,
+        "stop_mode": rules.stop_mode,
+        "confirm_close": rules.confirm_close,
+        "allow_short": True,
+    }
+    if rules.max_chase_ratio is not None:
+        strat_params["max_chase_ratio"] = rules.max_chase_ratio
+    strat_orb = get("orb")(strat_params)
+    strat_don = get("donchian_breakout")() if engine in ("donchian", "both") else None
+
+    # Index daily HTF context (^NSEI)
+    idx_htf = 0
+    try:
+        idx_src = source or "yahoo_chart"
+        idx_5m = store.ohlcv("^NSEI", "5m", use_cache=use_cache, source=idx_src)
+        idx_1d = store.ohlcv("^NSEI", "1d", use_cache=use_cache, source=idx_src)
+        idx_htf = int(trend_filter(idx_5m, idx_1d, 50, 14, 18.0, mode="ema_slope", slope_lookback=5).iloc[-1])
+    except Exception as exc:  # noqa: BLE001
+        log.debug("index HTF fetch failed (%s); continuing with neutral index bias", exc)
+
+    # Stage 1: fetch OHLCV bars and evaluate spot signals (concurrently when >2 names)
+    stage1: Dict[str, Dict[str, Any]] = {}
+    errors: Dict[str, str] = {}
+
+    def _run_one(s: str) -> Tuple[str, Optional[Dict[str, Any]], Optional[str]]:
+        res, err = _stage1_scan_symbol(
+            s, store=store, strat_orb=strat_orb, strat_don=strat_don,
+            engine=engine, source=source, use_cache=use_cache, rules=rules,
+        )
+        return s, res, err
+
+    if max_workers > 1 and len(raw_syms) > 2:
+        with ThreadPoolExecutor(max_workers=min(int(max_workers), len(raw_syms))) as pool:
+            for s, res, err in pool.map(_run_one, raw_syms):
+                if err:
+                    errors[s] = err
+                elif res is not None:
+                    stage1[s] = res
+    else:
+        for s in raw_syms:
+            _, res, err = _run_one(s)
+            if err:
+                errors[s] = err
+            elif res is not None:
+                stage1[s] = res
+
+    # Stage 2: politely fetch delivery + option chains ONLY for Stage-1 survivors
+    candidates: List[OptionScanCandidate] = []
+    for sym in raw_syms:
+        st = stage1.get(sym)
+        if st is None:
+            continue
+        is_idx = st["is_idx"]
+        prev_deliv: Optional[float] = None
+        deliv_q: Optional[float] = None
+        deliv_fetched = False
+        chain_cache: Dict[int, Tuple[Optional[str], Optional[int], Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]] = {}
+
+        for setup_name, setup_dte, side, orb_time, brk_lvl, und_stop, cur_r, stopped in st["setups"]:
+            want_chain = _should_fetch_chain(
+                side=side, stopped=stopped, htf_trend=st["htf"],
+                index_htf_trend=idx_htf, rv20_pct=st["rv20_pct"],
+                cur_r=cur_r, is_idx=is_idx, rules=rules,
+            )
+            expiry: Optional[str] = None
+            dte: Optional[int] = None
+            rec: Optional[Dict[str, Any]] = None
+            ltp_ctx: Optional[Dict[str, Any]] = None
+            feed_state: Optional[str] = None
+
+            if want_chain:
+                if not deliv_fetched:
+                    prev_deliv, deliv_q = _prev_delivery_stats(
+                        sym, as_of_date, st["df1d"],
+                        use_cache=use_cache,
+                        include_delivery=rules.include_delivery and not is_idx,
+                        fetch=delivery_fetch,
+                    )
+                    deliv_fetched = True
+                if setup_dte not in chain_cache:
+                    ex_p, dt_p, rec_p = _fetch_chain_with_fallback(
+                        sym, as_of_date=as_of_date, min_dte=setup_dte,
+                        http=http, dhan_client=dhan, chain_source=chain_source,
+                    )
+                    ltp_p = ltp_features(rec_p) if rec_p else None
+                    fh_p = assess_chain_health(rec_p).state.value if rec_p else None
+                    chain_cache[setup_dte] = (ex_p, dt_p, rec_p, ltp_p, fh_p)
+                expiry, dte, rec, ltp_ctx, feed_state = chain_cache[setup_dte]
+
+            opt_pick = (
+                pick_option_contract(
+                    rec, st["last"], dte or setup_dte, st["rv20_pct"] / 100.0,
+                    side, target_delta=rules.target_delta,
+                    symbol=sym, lot_map=lot_map,
+                )
+                if (rec and side != 0) else None
+            )
+
+            candidates.append(evaluate_option_candidate(
+                symbol=sym,
+                as_of_ist=st["as_of_ist"],
+                spot=st["last"],
+                or_low=st["rlo"],
+                or_high=st["rhi"],
+                side=side,
+                orb_time=orb_time,
+                breakout_level=brk_lvl,
+                underlying_stop=und_stop,
+                cur_r=cur_r,
+                stopped=stopped,
+                htf_trend=st["htf"],
+                index_htf_trend=idx_htf,
+                rv20_pct=st["rv20_pct"],
+                expiry=expiry,
+                dte=dte,
+                option=opt_pick,
+                ltp=ltp_ctx,
+                rules=rules,
+                prev_delivery_pct=prev_deliv,
+                delivery_quantile=deliv_q,
+                feed_health=feed_state,
+                setup=setup_name,
+                chain_skipped=not want_chain,
+            ))
+
+    return rank_option_candidates(candidates), errors

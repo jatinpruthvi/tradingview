@@ -634,7 +634,7 @@ tvlab serve --market indian_equities --style swing --data-source nse
 # dashboard -> http://0.0.0.0:8000
 ```
 
-One screen, six tabs, and it starts the briefing by itself: opening it answers
+One screen, nine tabs, and it starts the briefing by itself: opening it answers
 "what does today look like" without being told to. All computation is server-side;
 the browser only renders.
 
@@ -646,6 +646,22 @@ the browser only renders.
 | **Scan** | every symbol's current state: trend, ADX, RSI, ATR%, sweep age, zone, signal |
 | **Journal** | what past shortlists actually did, scored in R |
 | **Backtest** | equity, KPIs, per-symbol rows, exit/setup breakdown, and the latest study report |
+| **Variants** | the ORB hypothesis suite on one identical sample: per-variant metrics, deltas against baseline, and every DSR penalised for all 13 trials |
+| **Options** | Black-Scholes long-Call/Put sweep over the strategy's bar signals, with the model's assumptions printed above the table |
+| **Chain** | the live NSE LTP Calculator read-out (S/R walls, WTT/WTB shifting, COA, EOR/EOS), a Call/Put read-out that turns those levels into a leg with a trigger and an invalidation, and the forward-collected panel it accumulates into |
+
+Variants and options are studies, not scans, so they run as background jobs and are
+started by a button rather than on tab open - thirteen full studies take a minute or
+two. Recording an LTP snapshot is a **POST** (`POST /api/chain/ltp`): the panel is
+forward-collected and NSE publishes no history, so a polling browser must not be able
+to append to it by reloading a page. The read-only `GET` returns the same rows and
+writes nothing.
+
+The Call/Put read-out at the top of that tab is a rule over the same measured levels,
+not a validated signal: it names a leg, the level that would trigger it and the level
+that would invalidate it, and answers `WAIT` when the walls disagree or the regime is
+a range. It is derived on read and deliberately absent from the panel schema, so the
+forward-collected parquet keeps its exact shape.
 
 Two things make it usable on a real universe rather than only on a watchlist:
 

@@ -1482,7 +1482,7 @@ def variants(market, style, config, set_pairs, symbols, data_source, preset,
 
 
 # --------------------------------------------------------------------- options
-@cli.command("options")
+@cli.group("options", invoke_without_command=True)
 @click.option("--market", default="indian_equities", show_default=True)
 @click.option("--style", default="intraday", show_default=True)
 @click.option("--config", type=click.Path(exists=True, path_type=Path), default=None)
@@ -1492,24 +1492,49 @@ def variants(market, style, config, set_pairs, symbols, data_source, preset,
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
                                   "nse", "yahoo_chart", "nse_delivery"]))
+@click.option("--max-chase", type=float, default=0.50, show_default=True,
+              help="ORB breakout chase cap as multiple of opening range width (0 disables)")
+@click.option("--stop-mode", default="midpoint", show_default=True,
+              type=click.Choice(["opposite", "midpoint", "midpoint_on_wide"]),
+              help="ORB underlying stop mode (midpoint cuts failed breakouts earlier)")
+@click.option("--no-htf", is_flag=True, help="disable daily HTF trend alignment on ORB")
+@click.option("--risk-pct", type=float, default=0.02, show_default=True,
+              help="fraction of capital risked per option trade")
+@click.option("--capital", type=float, default=500_000.0, show_default=True,
+              help="initial account capital in INR for rupee-cost & CAGR sweeps")
+@click.option("--include-delivery", is_flag=True,
+              help="attach NSE delivery % so delivery-filtered sweeps activate")
 @click.option("--out", type=click.Path(path_type=Path), default=None,
               help="optional CSV path to save the option sweep table")
-def options_cmd(market, style, config, set_pairs, symbols, strategy_name, data_source, out) -> None:
-    """Simulate Black-Scholes long Calls/Puts over underlying bar signals."""
+@click.pass_context
+def options_cmd(ctx, market, style, config, set_pairs, symbols, strategy_name,
+                data_source, max_chase, stop_mode, no_htf, risk_pct, capital,
+                include_delivery, out) -> None:
+    """Black-Scholes option-buying sweep and live CE/PE scanner."""
+    if ctx.invoked_subcommand is not None:
+        return
     from .backtest.options_sim import run_option_study
 
     cfg = _cfg(market, style, config, set_pairs, data_source)
+    overrides: Dict[str, Any] = {
+        "backtest.initial_capital": capital,
+        "risk.risk_per_trade": risk_pct,
+    }
     if strategy_name:
-        overrides: Dict[str, Any] = {"strategy.name": strategy_name}
+        overrides["strategy.name"] = strategy_name
         if strategy_name == "orb" and cfg.universe.market == "indian_equities":
             overrides.setdefault("strategy.params.session_tz", "Asia/Kolkata")
             overrides.setdefault("strategy.params.min_range_pct", 0.005)
             overrides.setdefault("strategy.params.max_entry_tod", "11:30")
-        cfg = cfg.merge(overrides)
+            overrides.setdefault("strategy.params.stop_mode", stop_mode)
+            overrides.setdefault("strategy.params.use_bias", not no_htf)
+            if max_chase > 0:
+                overrides.setdefault("strategy.params.max_chase_ratio", max_chase)
+    cfg = cfg.merge(overrides)
     syms = _symbols_arg(cfg, symbols)
 
     with console.status(f"simulating option-buying sweep on {len(syms)} symbol(s)..."):
-        df = run_option_study(cfg, symbols=syms, source=data_source)
+        df = run_option_study(cfg, symbols=syms, source=data_source, include_delivery=include_delivery)
 
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1522,8 +1547,8 @@ def options_cmd(market, style, config, set_pairs, symbols, strategy_name, data_s
     for _, row in df.iterrows():
         t.add_row(*[_cell(row[c]) for c in df.columns])
     console.print(t)
-    console.print("\n[dim]Modelled via causal trailing 20d RV x iv_markup, Black-Scholes Gamma/Theta, "
-                  "and 100 bps round-trip option cost+spread.[/dim]")
+    console.print("\n[dim]Modelled via causal trailing 20d RV x iv_markup and Black-Scholes Gamma/Theta; "
+                  "rupee rows include INR 20/order + statutory charges.[/dim]")
 
 
 # -------------------------------------------------------------------- validate
@@ -2229,7 +2254,7 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
     actual returns; never modifies orb or suggest rankings on its own.
     """
     from .data.nse import IST
-    from .data.option_chain import append_ltp_rows, snapshot_ltp
+    from .data.option_chain import append_ltp_rows, leg_suggestion, snapshot_ltp
 
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
     path = Path(out) if out else REPO_ROOT / DEFAULT_LTP_PANEL
@@ -2255,6 +2280,20 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
         )
     console.print(t)
 
+    # The read-out goes under the table rather than in a column: ten columns
+    # already overflow an 80-column terminal, and a clipped header is exactly
+    # how a direction gets read without its trigger.
+    console.print("[bold]Call/Put read-out[/bold] [dim](a rule over these levels, not "
+                  "a tested edge)[/dim]")
+    for r in rows:
+        s = leg_suggestion(r if r["ok"] else None)
+        if s["trigger"] is not None and s["invalidate"] is not None:
+            tail = (f"trigger {s['trigger']:,.2f} ({s['trigger_dist_pct']:+.2f}%), "
+                    f"invalidate {s['invalidate']:,.2f}")
+        else:
+            tail = f"{s['regime'] or 'no regime'} - no directional leg"
+        console.print(f"  [bold]{r['symbol']}[/bold] {s['action']} {s['status']} - {tail}")
+
     if dry_run:
         console.print("[dim]--dry-run: nothing written[/dim]")
         return
@@ -2263,6 +2302,225 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
     ok = sum(1 for r in rows if r["ok"])
     console.print(f"[bold]{ok}/{len(rows)} usable[/bold] - {path} now holds "
                   f"{len(panel)} row(s) across {panel['as_of'].nunique()} day(s)")
+
+
+@options_cmd.command("scan")
+@click.option("--market", default="indian_equities", show_default=True)
+@click.option("--style", default="intraday", show_default=True)
+@click.option("--config", type=click.Path(exists=True, path_type=Path), default=None)
+@click.option("--symbols", default=None,
+              help="comma-separated NSE symbols (default: top 15 liquid F&O names)")
+@click.option("--max-entry-r", type=float, default=0.35, show_default=True,
+              help="rule 1: max R extension above ORB breakout")
+@click.option("--min-wall-dist", type=float, default=1.5, show_default=True,
+              help="rule 2: min % distance to STRONG option wall")
+@click.option("--no-htf", is_flag=True, help="disable rule 3 daily HTF alignment")
+@click.option("--min-vol", type=int, default=3000, show_default=True,
+              help="rule 4: min option volume")
+@click.option("--min-oi", type=int, default=2000, show_default=True,
+              help="rule 4: min option open interest")
+@click.option("--max-spread", type=float, default=0.60, show_default=True,
+              help="rule 4: max bid-ask spread %")
+@click.option("--max-iv-rv", type=float, default=1.05, show_default=True,
+              help="rule 5: max ATM IV / RV20 ratio")
+@click.option("--min-top-lots", type=float, default=2.0, show_default=True,
+              help="rule 4b: min top-book depth in lots (when bid/ask qty & lot size available)")
+@click.option("--max-cost-pct", type=float, default=3.0, show_default=True,
+              help="rule 4d: max estimated rupee RT charges as % of 1-lot premium")
+@click.option("--max-delivery", type=float, default=None,
+              help="opt-in rule 6: veto names with yesterday delivery % above this cap")
+@click.option("--losing-time-stop", type=float, default=0.0, show_default=True,
+              help="opt-in fraction of remaining session after which losing options exit early")
+@click.option("--max-chase", type=float, default=0.50, show_default=True,
+              help="ORB breakout-bar chase cap as multiple of opening range width (0 disables)")
+@click.option("--stop-mode", default="midpoint", show_default=True,
+              type=click.Choice(["opposite", "midpoint", "midpoint_on_wide"]),
+              help="ORB underlying stop mode")
+@click.option("--min-dte-index", type=int, default=5, show_default=True,
+              help="minimum DTE for index contracts (5 avoids <4 DTE gamma whipsaws)")
+@click.option("--min-rv20", type=float, default=11.0, show_default=True,
+              help="minimum causal 20d RV% (0 disables)")
+@click.option("--max-idx-rv20", type=float, default=22.0, show_default=True,
+              help="maximum causal 20d RV% on indices (0 disables)")
+@click.option("--engine", default="orb", show_default=True,
+              type=click.Choice(["orb", "donchian", "both"]),
+              help="setup engine ('both' checks ORB plus 14-DTE index Donchian breakouts)")
+@click.option("--confirm-close", is_flag=True,
+              help="require candle close beyond opening range (fewer, higher-winrate entries)")
+@click.option("--risk-pct", type=float, default=0.02, show_default=True,
+              help="fraction of capital risked per option trade for lot sizing")
+@click.option("--max-prem-pct", type=float, default=0.15, show_default=True,
+              help="max fraction of capital deployed per option position")
+@click.option("--capital", type=float, default=100_000.0, show_default=True,
+              help="account capital in INR used for lot sizing and cost% estimates")
+@click.option("--chain-source", default="auto", show_default=True,
+              type=click.Choice(["auto", "nse", "dhan"]),
+              help="option-chain feed source (auto falls back to Dhan if env credentials set)")
+@click.option("--top-fo", type=int, default=40, show_default=True,
+              help="scan NIFTY + top N liquid NSE F&O stocks when --symbols omitted (0 uses static 16)")
+@click.option("--no-delivery", is_flag=True, help="skip prior-session NSE delivery % lookup")
+@click.option("--cached", is_flag=True, help="reuse cached 5m/1d bars instead of live fetch")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
+                 no_htf, min_vol, min_oi, max_spread, max_iv_rv, min_top_lots,
+                 max_cost_pct, max_delivery, losing_time_stop, max_chase,
+                 stop_mode, min_dte_index, min_rv20, max_idx_rv20, engine,
+                 confirm_close, risk_pct, max_prem_pct, capital,
+                 chain_source, top_fo, no_delivery, cached, as_json) -> None:
+    """Scan live NSE F&O stocks and NIFTY for option-buying setups."""
+    import json as _json
+
+    from .screener.options_scan import OptionFilterConfig, scan_live_options
+
+    cfg = _cfg(market, style, config, ())
+    syms = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    rules = OptionFilterConfig(
+        max_chase_ratio=max_chase if max_chase > 0 else None,
+        stop_mode=stop_mode,
+        min_dte_index=min_dte_index,
+        min_rv20_pct=min_rv20 if min_rv20 > 0 else None,
+        max_rv20_pct_index=max_idx_rv20 if max_idx_rv20 > 0 else None,
+        confirm_close=confirm_close,
+        max_entry_r=max_entry_r,
+        min_strong_wall_dist_pct=min_wall_dist,
+        require_htf_alignment=not no_htf,
+        min_option_volume=min_vol,
+        min_option_oi=min_oi,
+        max_spread_pct=max_spread,
+        max_iv_rv_ratio=max_iv_rv,
+        min_top_book_lots=min_top_lots,
+        max_cost_pct_of_prem=max_cost_pct,
+        max_prev_delivery_pct=max_delivery,
+        losing_time_stop_fraction=losing_time_stop,
+        capital=capital,
+        risk_per_trade=risk_pct,
+        max_premium_pct=max_prem_pct,
+        include_delivery=not no_delivery,
+    )
+    http = _chain_client()
+    with console.status("scanning live option-buying setups..."):
+        rows, errors = scan_live_options(
+            cfg, syms, http=http, rules=rules, use_cache=cached,
+            chain_source=chain_source, signal_engine=engine,
+            top_fo=0 if cached else top_fo,
+        )
+
+    if as_json:
+        click.echo(_json.dumps({
+            "approved": [r.to_dict() for r in rows if r.approved],
+            "all": [r.to_dict() for r in rows],
+            "errors": errors,
+        }, indent=2, default=str))
+        return
+
+    approved = [r for r in rows if r.approved]
+    vetoed = [r for r in rows if not r.approved]
+
+    def _contract_lbl(r) -> str:
+        if r.strike is None or not r.option_type:
+            return "-"
+        k_lbl = int(r.strike) if float(r.strike).is_integer() else r.strike
+        return f"{r.expiry or ''} {k_lbl} {r.option_type}".strip()
+
+    def _opt_price_lbl(r) -> str:
+        if r.option_ltp is None:
+            return "-"
+        if r.bid and r.ask:
+            return f"{r.option_ltp:,.2f} ({r.bid:,.2f}/{r.ask:,.2f})"
+        return f"{r.option_ltp:,.2f}"
+
+    def _lots_depth_lbl(r) -> str:
+        if r.recommended_lots is not None and r.top_book_lots is not None:
+            return f"{r.recommended_lots}L ({r.top_book_lots:.1f}L)"
+        if r.recommended_lots is not None:
+            return f"{r.recommended_lots}L"
+        if r.top_book_lots is not None:
+            return f"- ({r.top_book_lots:.1f}L)"
+        return "-"
+
+    def _zone_lbl(lo, hi, prefix: str = "") -> str:
+        if lo is None or hi is None:
+            return "-"
+        return f"{prefix}{lo:,.2f}-{hi:,.2f}"
+
+    t = Table(title=f"Approved option-buying picks ({len(approved)}/{len(rows)})")
+    for col, just, nw in (
+        ("symbol", "left", True), ("action", "center", True), ("contract", "left", True),
+        ("opt_ltp (bid/ask)", "right", True), ("buy_limit", "right", True),
+        ("delta", "right", True), ("iv/rv", "right", True),
+        ("spread%", "right", True), ("curR", "right", True),
+        ("spot_stop", "right", True), ("prem_stop", "right", True), ("prem_tgt", "right", True),
+        ("lots(depth)", "right", True), ("cost%", "right", True),
+    ):
+        t.add_column(col, justify=just, no_wrap=nw)
+    for r in approved:
+        sym_lbl = r.symbol if getattr(r, "setup", "ORB") == "ORB" else f"{r.symbol} ({r.setup})"
+        sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
+        tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
+        t.add_row(
+            sym_lbl, f"[bold green]{r.action}[/bold green]", _contract_lbl(r),
+            _opt_price_lbl(r), _cell(r.opt_entry_limit),
+            _cell(r.delta), _cell(r.iv_rv_ratio),
+            _cell(r.spread_pct), _pct(r.cur_r),
+            _cell(r.underlying_stop), _cell(sl_px), _cell(tp_px),
+            _lots_depth_lbl(r), _cell(r.cost_pct_of_prem),
+        )
+    console.print(t)
+
+    if approved:
+        console.print("\n[green]Execution Plan (Approved):[/green]")
+        for r in approved:
+            sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
+            tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
+            lots_txt = f" | Qty={r.recommended_lots} lots" if r.recommended_lots else ""
+            console.print(
+                f"  • [bold]{r.symbol} {r.action}[/bold]: {_contract_lbl(r)} | "
+                f"BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} (zone ₹{_zone_lbl(r.opt_entry_low, r.opt_entry_high)}, "
+                f"spot {_zone_lbl(r.spot_entry_low, r.spot_entry_high)}){lots_txt} | "
+                f"EXIT: SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST"
+            )
+
+    if vetoed:
+        vt = Table(title="Filtered / vetoed candidates (with contract & option price)")
+        for col, just, nw in (
+            ("symbol", "left", True), ("action", "center", True), ("contract", "left", True),
+            ("opt_ltp", "right", True), ("buy_limit", "right", True),
+            ("prem_stop", "right", True), ("prem_tgt", "right", True),
+            ("curR", "right", True), ("iv/rv", "right", True), ("vetoes", "left", False),
+        ):
+            vt.add_column(col, justify=just, no_wrap=nw)
+        for r in vetoed:
+            sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
+            tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
+            vt.add_row(
+                r.symbol, r.action, _contract_lbl(r),
+                _cell(r.option_ltp), _cell(r.opt_entry_limit),
+                _cell(sl_px), _cell(tp_px),
+                _pct(r.cur_r), _cell(r.iv_rv_ratio), ", ".join(r.vetoes),
+            )
+        console.print(vt)
+    if not approved:
+        near_miss = [
+            r for r in vetoed
+            if r.option_ltp is not None and r.vetoes
+            and all(v.startswith("extended_entry") for v in r.vetoes)
+        ]
+        if near_miss:
+            console.print("\n[yellow]No fresh entries passed all rules right now; "
+                          "pullback watchlist (only vetoed for extension):[/yellow]")
+            for r in near_miss[:3]:
+                sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
+                tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
+                console.print(
+                    f"  • [bold]{r.symbol} {r.action}[/bold]: {_contract_lbl(r)} "
+                    f"(now ₹{_cell(r.option_ltp)}, Delta {_cell(r.delta)}, IV/RV {_cell(r.iv_rv_ratio)}) | "
+                    f"BUY LIMIT on pullback @ ₹{_cell(r.opt_entry_limit)} (opt zone ₹{_zone_lbl(r.opt_entry_low, r.opt_entry_high)}, "
+                    f"spot {_zone_lbl(r.spot_entry_low, r.spot_entry_high)}) | "
+                    f"EXIT: SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST"
+                )
+    if errors:
+        console.print(f"[yellow]errors ({len(errors)}): {errors}[/yellow]")
 
 
 def _pct(v: Optional[float]) -> str:

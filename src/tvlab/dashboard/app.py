@@ -15,18 +15,27 @@ Endpoints
 ``GET  /api/suggest``         cost-adjusted ranked ideas for one symbol
 ``GET  /api/daily``           the daily briefing (scan + rank + fundamental gates)
 ``GET  /api/review``          score the journal: what past shortlists actually did
+``GET  /api/variants``        controlled strategy variants with DSR trial correction
+``GET  /api/options``         Black-Scholes long-Call/Put sweep over bar signals
+``GET  /api/chain/ltp``       live LTP Calculator snapshot (read-only)
+``POST /api/chain/ltp``       the same snapshot, appended to the record-only panel
+``GET  /api/chain/ltp/panel`` what that panel has accumulated
 ``GET  /api/report``          the most recent study's report.json, if present
 ``POST /api/config``          change market/style/strategy/params for the session
 
-Only ``POST /api/config`` mutates anything. ``/api/daily`` can append to the journal
-but only when asked explicitly, and ``/api/review`` is read-only by construction - a
-GET that writes to the record it is measuring would be a surprise.
+Only ``POST /api/config`` and ``POST /api/chain/ltp`` mutate anything. ``/api/daily``
+can append to the journal but only when asked explicitly, and ``/api/review`` is
+read-only by construction - a GET that writes to the record it is measuring would
+be a surprise. Recording a chain snapshot is a POST for the same reason: the panel
+is forward-collected data that cannot be rebuilt, so a polling browser must not be
+able to touch it by accident.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -120,6 +129,20 @@ def _measured(cfg: AppConfig) -> Optional[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 - a missing report is not an API failure
         log.debug("no measured win rate available: %s", exc)
         return None
+
+
+def _records(df: Optional[pd.DataFrame]) -> List[Dict[str, Any]]:
+    """Rows as plain Python, with pandas' NA sentinels turned into ``None``.
+
+    ``to_dict`` on an ``Int64``/``float64`` panel hands back ``pd.NA`` and ``nan``,
+    which JSON cannot carry: the endpoint would 500 on the one row that is missing a
+    value, which in a forward-collected panel is most of them. Missing must arrive at
+    the browser as null so the table can print an em dash.
+    """
+    if df is None or df.empty:
+        return []
+    clean = df.astype(object).where(df.notna(), None)
+    return _json_safe(clean.to_dict(orient="records"))
 
 
 def _scan_payload(cfg: AppConfig, *, symbols=None, universe="auto", max_symbols=None,
@@ -284,6 +307,231 @@ def _briefing_payload(cfg: AppConfig, *, symbols=None, universe="auto", max_symb
     payload["recent_runs"] = read_journal(REPO_ROOT / c.output.dir, limit=10)
     payload["universe"] = universe_note
     return _json_safe(payload)
+
+
+def _variants_payload(cfg: AppConfig, *, preset="orb", symbols=None, universe="auto",
+                      max_symbols=None, timeframe=None, walk_forward=False) -> Dict[str, Any]:
+    """Controlled variants on one identical sample - ``tvlab variants``.
+
+    Delegates to :mod:`tvlab.variants`, so the browser and the terminal score the
+    same hypotheses on the same bars. Every DSR is penalised for the full trial
+    count: the whole point of the runner is that searching thirteen variants does
+    not get to masquerade as a single test.
+    """
+    from ..variants import orb_improvement_variants, run_variants
+
+    c = cfg
+    if timeframe:
+        c = c.merge({"timeframe.execution": timeframe})
+    syms, universe_note = resolve_universe(c, symbols, universe, max_symbols)
+    if not syms:
+        raise ValueError("no symbols to run variants on")
+
+    sess_tz = "Asia/Kolkata" if c.universe.market == "indian_equities" else None
+    specs = orb_improvement_variants(session_tz=sess_tz) if preset == "orb" else []
+    if not specs:
+        raise ValueError(f"unknown variant preset {preset!r}; available: orb")
+
+    df = run_variants(c, specs, symbols=syms, source=None, use_walk_forward=walk_forward)
+    rows = _records(df)
+    return _json_safe({
+        "rows": rows,
+        "n_rows": len(rows),
+        "n_trials": len(specs),
+        "preset": preset,
+        "walk_forward": bool(walk_forward),
+        "market": c.universe.market,
+        "strategy": c.strategy.name,
+        "timeframe": c.timeframe.execution,
+        "symbols": syms,
+        "universe": universe_note,
+        "note": (f"All {len(specs)} trials are credited to every deflated Sharpe above. "
+                 f"A variant is only worth keeping if it improves DSR and out-of-sample "
+                 f"behaviour in isolation, not merely the in-sample return."),
+    })
+
+
+def _options_payload(cfg: AppConfig, *, symbols=None, universe="auto", max_symbols=None,
+                     timeframe=None, strategy_name=None) -> Dict[str, Any]:
+    """Long Call/Put buying sweep - ``tvlab options``.
+
+    Delegates to :mod:`tvlab.backtest.options_sim`. The payload states the model's
+    assumptions explicitly because the numbers are not a market measurement: implied
+    vol is a multiple of trailing realised vol, there is no skew, and an option buyer
+    pays a spread on premium rather than on notional.
+    """
+    from ..backtest.options_sim import default_option_sweep, run_option_study
+
+    c = cfg
+    overrides: Dict[str, Any] = {}
+    if timeframe:
+        overrides["timeframe.execution"] = timeframe
+    if strategy_name:
+        overrides["strategy.name"] = strategy_name
+    if strategy_name == "orb" and c.universe.market == "indian_equities":
+        # The same defaults the CLI applies: ORB is session-anchored and its edge on
+        # NSE lives in the first hour, so a run without these is a different study.
+        overrides.setdefault("strategy.params.session_tz", "Asia/Kolkata")
+        overrides.setdefault("strategy.params.min_range_pct", 0.005)
+        overrides.setdefault("strategy.params.max_entry_tod", "11:30")
+    if overrides:
+        c = c.merge(overrides)
+    syms, universe_note = resolve_universe(c, symbols, universe, max_symbols)
+    if not syms:
+        raise ValueError("no symbols to simulate options on")
+
+    configs = default_option_sweep()
+    df = run_option_study(c, symbols=syms, source=None, configs=configs)
+    rows = _records(df)
+    base = configs[0]
+    return _json_safe({
+        "rows": rows,
+        "n_rows": len(rows),
+        "n_configs": len(configs),
+        "strategy": c.strategy.name,
+        "market": c.universe.market,
+        "timeframe": c.timeframe.execution,
+        "symbols": syms,
+        "universe": universe_note,
+        "source": c.data.source,
+        "assumptions": {
+            "pricing": "Black-Scholes European, r = 6.5%, no skew",
+            "iv": f"implied vol = markup x trailing 20-session realised vol "
+                  f"(causal, shifted one session), default markup {base.iv_rv_markup:.2f}",
+            "premium_stop_pct": base.premium_stop_pct * 100,
+            "premium_target_mult": base.premium_target_mult,
+            "underlying_stop": base.use_underlying_stop,
+            "fee_bps_per_side": base.option_fee_bps,
+            "spread_bps_per_side": base.option_spread_bps,
+            "max_premium_pct": base.max_premium_pct * 100,
+        },
+        "note": ("These are modelled option trades, not observed fills: no skew, no "
+                 "vol-of-vol, and IV is trailing realised vol x markup. Treat a "
+                 "positive row as a hypothesis about Gamma/Theta, not as an edge."),
+    })
+
+
+def _chain_client():
+    """Chain HTTP client. A function so tests can replace it without the network."""
+    from ..data.option_chain import ChainHttp
+
+    return ChainHttp()
+
+
+def _ltp_path() -> Path:
+    from ..cli import DEFAULT_LTP_PANEL
+
+    return REPO_ROOT / DEFAULT_LTP_PANEL
+
+
+def _with_suggestions(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Attach the Call/Put read-out to each row, in place.
+
+    The rule itself lives in :func:`tvlab.data.option_chain.leg_suggestion` so the
+    dashboard and ``tvlab chain ltp`` cannot drift. A failed row gets the "no
+    setup" answer rather than a direction: a chain that did not load is not a
+    reason to be flat, and it is certainly not a call.
+    """
+    from ..data.option_chain import leg_suggestion
+
+    for row in rows:
+        row["suggestion"] = leg_suggestion(row if bool(row.get("ok")) else None)
+    return rows
+
+
+def _ltp_payload(*, symbols="NIFTY", min_dte=0, record=False) -> Dict[str, Any]:
+    """Live LTP Calculator read-out, and optionally append it to the panel.
+
+    Record-only by design. The features exist so they can be tested against forward
+    returns once the panel has enough sessions; nothing here feeds ``scan``,
+    ``suggest`` or the ORB ranking. A per-symbol failure is a row with ``ok=False``
+    and an ``error``, not a 500: one bad NSE answer must not lose the other names.
+
+    Each row also carries the leg read-out (``suggestion``) derived from that row's
+    own levels; it is computed here, on read, and never written to the panel.
+    """
+    from ..data.nse import IST
+    from ..data.option_chain import append_ltp_rows, snapshot_ltp
+
+    syms = [s.strip().upper() for s in str(symbols or "NIFTY").split(",") if s.strip()]
+    if not syms:
+        raise ValueError("no symbols given")
+    today = datetime.now(IST).date()
+    http = _chain_client()
+    rows = [snapshot_ltp(http, sym, today=today, min_dte=int(min_dte or 0)) for sym in syms]
+
+    path = _ltp_path()
+    panel_rows = panel_days = None
+    if record:
+        panel = append_ltp_rows(path, rows)
+        panel_rows = int(len(panel))
+        panel_days = int(panel["as_of"].nunique())
+
+    rows = _with_suggestions(rows)
+    return _json_safe({
+        "rows": rows,
+        "n_rows": len(rows),
+        "n_ok": sum(1 for r in rows if r.get("ok")),
+        "as_of": today.isoformat(),
+        "min_dte": int(min_dte or 0),
+        "recorded": bool(record),
+        "panel_path": str(path),
+        "panel_rows": panel_rows,
+        "panel_days": panel_days,
+        "note": ("Record-only: S/R walls, WTT/WTB shifting, COA regime and EOR/EOS are "
+                 "not wired into any ranking. They are collected so they can be tested "
+                 "against forward returns once 40+ sessions exist. The CALL/PUT "
+                 "read-out is a rule over those levels, not a validated signal."),
+    })
+
+
+def _ltp_panel_payload(*, symbol=None, days=60) -> Dict[str, Any]:
+    """What the forward-collected LTP panel has accumulated so far."""
+    from ..data.option_chain import load_ltp_panel
+
+    path = _ltp_path()
+    try:
+        panel = load_ltp_panel(path)
+    except Exception as exc:  # noqa: BLE001 - a refused panel is a finding, not a 500
+        return _json_safe({"available": False, "panel_path": str(path),
+                           "detail": f"cannot read the panel: {type(exc).__name__}: {exc}",
+                           "rows": [], "history": []})
+    if panel.empty:
+        return _json_safe({
+            "available": False,
+            "panel_path": str(path),
+            "detail": f"no LTP panel at {path}",
+            "next_step": "press “Record to panel”, or run `tvlab chain ltp --symbols NIFTY`",
+            "rows": [], "history": [],
+        })
+
+    usable = panel[panel["ok"].astype(bool)]
+    latest = str(panel["as_of"].max())
+    syms = sorted({str(s) for s in panel["symbol"]})
+    focus = str(symbol or syms[0]).upper()
+    hist = panel[panel["symbol"] == focus].sort_values("as_of").tail(int(days))
+    hist_cols = [c for c in ("as_of", "spot", "sup_strike", "res_strike", "sup_state",
+                             "res_state", "coa_regime", "eos", "eor", "ok")
+                 if c in hist.columns]
+    day = panel[panel["as_of"] == latest]
+    return _json_safe({
+        "available": True,
+        "panel_path": str(path),
+        "n_rows": int(len(panel)),
+        "n_days": int(panel["as_of"].nunique()),
+        "n_usable": int(len(usable)),
+        "coverage_pct": (len(usable) / len(panel) * 100.0) if len(panel) else None,
+        "n_symbols": len(syms),
+        "symbols": syms,
+        "first_day": str(panel["as_of"].min()),
+        "latest": latest,
+        "rows": _with_suggestions(_records(day.head(50))),
+        "focus": focus,
+        "history": _with_suggestions(_records(hist[hist_cols])),
+        "note": ("A forward-collected panel. Rows are replaced per day and symbol, so "
+                 "re-recording today is safe. Nothing here is a signal until it has "
+                 "been tested against forward returns."),
+    })
 
 
 class AppState:
@@ -734,6 +982,18 @@ def create_app(cfg: Optional[AppConfig] = None) -> FastAPI:
                 trendlines=bool(params.get("trendlines", False)),
                 max_breakeven=float(params.get("max_breakeven") or 0.60),
                 progress=prog)
+        # Variants and options are studies, not scans: they take no worker pool, and
+        # neither reports intra-run progress, so the job's elapsed time is the only
+        # honest indicator while one is running.
+        study = {k: v for k, v in common.items() if k != "workers"}
+        if kind == "variants":
+            return lambda prog: _variants_payload(
+                cfg, **study,
+                preset=str(params.get("preset") or "orb"),
+                walk_forward=bool(params.get("walk_forward", False)))
+        if kind == "options":
+            return lambda prog: _options_payload(
+                cfg, **study, strategy_name=params.get("strategy") or None)
         return lambda prog: _scan_payload(
             cfg, **common,
             top=_opt_int(params.get("top")),
@@ -749,9 +1009,10 @@ def create_app(cfg: Optional[AppConfig] = None) -> FastAPI:
         should not make the answer fifteen minutes staler.
         """
         kind = str(payload.get("kind") or "").strip()
-        if kind not in ("daily", "suggest", "scan"):
-            raise HTTPException(status_code=400,
-                                detail=f"kind must be daily, suggest or scan; got {kind!r}")
+        if kind not in ("daily", "suggest", "scan", "variants", "options"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"kind must be daily, suggest, scan, variants or options; got {kind!r}")
         params = dict(payload.get("params") or {})
         running = runner.active(kind)
         # Only an identical request joins: a scan that started under NSE must not
@@ -894,6 +1155,99 @@ def create_app(cfg: Optional[AppConfig] = None) -> FastAPI:
         payload["_mtime"] = pd.Timestamp(newest.stat().st_mtime, unit="s", tz="UTC").isoformat()
         payload["available"] = True
         return _json_safe(payload)
+
+    # ---------------------------------------------------------------- variants
+    @app.get("/api/variants")
+    def api_variants(
+        symbols: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        preset: str = Query("orb", description="built-in variant suite"),
+        walk_forward: bool = Query(False,
+                                   description="also score the primary symbol out of sample"),
+        universe: str = Query("auto", description="auto | config | source"),
+        max_symbols: Optional[int] = Query(None, ge=0),
+    ) -> Dict[str, Any]:
+        """Run the named variant suite on one identical sample.
+
+        Same code path as ``tvlab variants``: one rule with one change at a time,
+        each scored against the baseline on the same bars, with every DSR penalised
+        for the full trial count. The long-running version of this is the ``variants``
+        job; this endpoint exists for scripts and for a small universe.
+        """
+        try:
+            return _variants_payload(state.cfg, preset=preset, symbols=symbols,
+                                     universe=universe, max_symbols=max_symbols,
+                                     timeframe=timeframe, walk_forward=walk_forward)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ----------------------------------------------------------------- options
+    @app.get("/api/options")
+    def api_options(
+        symbols: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        strategy: Optional[str] = Query(None, description="strategy whose signals to replay"),
+        universe: str = Query("auto", description="auto | config | source"),
+        max_symbols: Optional[int] = Query(None, ge=0),
+    ) -> Dict[str, Any]:
+        """Buy Calls/Puts on the strategy's bar signals and price them properly.
+
+        Same code path as ``tvlab options``. A spot backtest of an intraday signal says
+        nothing about buying premium - Gamma, Theta, IV>RV and the much wider percentage
+        spread on premium all have to be modelled, and ``assumptions`` in the payload
+        states exactly what was assumed rather than leaving it implicit in a return.
+        """
+        try:
+            return _options_payload(state.cfg, symbols=symbols, universe=universe,
+                                    max_symbols=max_symbols, timeframe=timeframe,
+                                    strategy_name=strategy)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # -------------------------------------------------------------- chain / ltp
+    @app.get("/api/chain/ltp")
+    def api_ltp_snapshot(
+        symbols: str = Query("NIFTY", description="comma-separated index or F&O names"),
+        min_dte: int = Query(0, ge=0, le=90, description="minimum DTE for expiry selection"),
+    ) -> Dict[str, Any]:
+        """Today's LTP Calculator read-out, read-only.
+
+        Deliberately does **not** write: the panel is forward-collected data that NSE
+        cannot rebuild, so recording is a POST. An unreachable NSE shows up as rows with
+        ``ok=false`` and an error each, which is a coverage fact rather than a 500.
+        """
+        try:
+            return _ltp_payload(symbols=symbols, min_dte=min_dte, record=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/chain/ltp")
+    def api_ltp_record(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Take the same snapshot and append it to the record-only panel.
+
+        POST rather than ``?record=true`` because this is the one dashboard action that
+        creates data which cannot be fetched again later. Re-running the same day
+        replaces that day's rows for those symbols, so a retry is safe.
+        """
+        try:
+            return _ltp_payload(symbols=payload.get("symbols") or "NIFTY",
+                                min_dte=_opt_int(payload.get("min_dte")) or 0,
+                                record=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/chain/ltp/panel")
+    def api_ltp_panel(
+        symbol: Optional[str] = Query(None, description="symbol whose history to show"),
+        days: int = Query(60, ge=1, le=2000, description="history rows for that symbol"),
+    ) -> Dict[str, Any]:
+        """What the forward-collected LTP panel has accumulated.
+
+        Leads with ``available`` and coverage, not with a feature: on day one there is
+        no panel, and a table of zeroes would read as "no positioning" rather than "no
+        data yet".
+        """
+        return _ltp_panel_payload(symbol=symbol, days=days)
 
     @app.get("/api/health")
     def health() -> Dict[str, Any]:
