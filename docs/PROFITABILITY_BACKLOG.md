@@ -88,6 +88,15 @@ version's 43 bp sits on the leg `risk.allow_short: false` forbids. That makes it
 a veto ("do not chase a name 2σ above VWAP today") and a cost check — not a way
 to choose the best stock of the day.
 
+**The max-statistic lead is also dead.** The one result in the repo that survived
+a correction for the *search* - top-1 excess +54.3 bp, t = 2.06, n = 60, null p95 =
+49.4 (p = 0.02) - was re-run on a second window (8 names x 39 sessions, 2026-12-01)
+with its kill criterion written down first: IC -0.0527 (t = -0.75), top-1 excess
++1.9 bp (t = 0.09), and a non-monotone quintile ladder (20.5 / 15.2 / 1.1 / 4.2 /
+13.7 bp). Non-monotone was the pre-agreed kill. The harness was deleted rather than
+kept for a third window, because a statistic that is one draw per day will always
+find a window that agrees with it.
+
 Caveats, because they bound the result: names are picked by *today's* traded
 value (survivorship and liquidity bias), the intraday sample is one 60-session
 window (Yahoo's cap), and the ICs are cost-free.

@@ -32,16 +32,26 @@ class VariantSpec:
     description: str = ""
 
 
-def orb_improvement_variants(session_tz: Optional[str] = None) -> List[VariantSpec]:
-    """The 10 isolated ORB hypotheses plus the combined setup.
+def orb_improvement_variants(session_tz: Optional[str] = None,
+                             exit_tod: Optional[str] = None) -> List[VariantSpec]:
+    """Every isolated ORB hypothesis the project has argued for, plus the combined setup.
 
     Always starts with ``baseline`` so every row reports its marginal lift over
     the unmodified OpeningRangeBreakout rule on the exact same sample.
+
+    ``exit_tod`` is the market's session close, passed in rather than defaulted:
+    every variant inherits it, and the ORB default of 15:25 would close an MCX
+    breakout eight hours before its 23:30 close - a different hypothesis wearing
+    the same label.
     """
-    base_tz: Dict[str, Any] = {"strategy.params.session_tz": session_tz} if session_tz else {}
+    base_tz: Dict[str, Any] = {"strategy.name": "orb"}
+    if session_tz:
+        base_tz["strategy.params.session_tz"] = session_tz
+    if exit_tod:
+        base_tz["strategy.params.exit_tod"] = exit_tod
 
     def _p(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"strategy.name": "orb", **base_tz}
+        out: Dict[str, Any] = dict(base_tz)
         if extra:
             out.update(extra)
         return out
@@ -69,6 +79,12 @@ def orb_improvement_variants(session_tz: Optional[str] = None) -> List[VariantSp
                     "Use range midpoint stop when ORB width >= 1.5%"),
         VariantSpec("target_2.5r", _p({"strategy.params.r_multiple": 2.5}),
                     "Take profit at 2.5R instead of holding all winners to close"),
+        VariantSpec("midpoint_stop", _p({"strategy.params.stop_mode": "midpoint"}),
+                    "Always stop at the ORB midpoint (half R) - the live scan's old "
+                    "default, now measured instead of assumed"),
+        VariantSpec("breadth_aligned", _p({"strategy.params.breadth_min": 0.55,
+                                           "strategy.params.breadth_max": 0.45}),
+                    "Long only when causal universe breadth >= 55%, short only <= 45%"),
         VariantSpec("rs_top_40pct", _p({"universe.rs_top_pct": 0.4}),
                     "Trade only causal top/bottom 40% relative-strength names"),
         VariantSpec("mis_costs_shorts_sizing", _p({
@@ -117,6 +133,11 @@ def run_variants(
         syms = ["BTC/USDT"]
     n_trials = max(len(variants), 1)
 
+    #: The first variant is the reference every delta is measured against (the ORB
+    #: suite names it ``baseline``). Reading the reference off "the first row that
+    #: produced a number" silently rebased every delta onto variant #2 when the
+    #: reference failed, reporting a lift that was never measured against baseline.
+    ref_name = variants[0].name
     rows: List[Dict[str, Any]] = []
     base_ret: Optional[float] = None
     base_sharpe: Optional[float] = None
@@ -135,12 +156,12 @@ def run_variants(
             pf = m.get("profit_factor")
             dsr = (m.get("deflated_sharpe") or {}).get("dsr")
 
-            if base_ret is None and ret is not None and np.isfinite(ret):
-                base_ret = float(ret)
-            if base_sharpe is None and sh is not None and np.isfinite(sh):
-                base_sharpe = float(sh)
-            if base_pf is None and pf is not None and np.isfinite(pf):
-                base_pf = float(pf)
+            if spec.name == ref_name:
+                # A broken reference leaves the deltas NaN rather than comparing
+                # against whichever variant happened to work.
+                base_ret = float(ret) if ret is not None and np.isfinite(ret) else None
+                base_sharpe = float(sh) if sh is not None and np.isfinite(sh) else None
+                base_pf = float(pf) if pf is not None and np.isfinite(pf) else None
 
             oos_ret = np.nan
             oos_wf_wins = ""

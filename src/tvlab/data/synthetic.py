@@ -84,6 +84,7 @@ ASSET_CLASS_BETA: Dict[str, float] = {
     "us":     0.65,
     "india":  0.60,
     "forex":  0.15,
+    "mcx":    0.55,   # gold/silver and the LME complex move together
 }
 
 
@@ -389,6 +390,23 @@ DEFAULT_BASKET: Dict[str, Dict[str, object]] = {
                   market="india", base_volume=2_800_000),
     "BAJFINANCE.NS": dict(start_price=6_900, regime_mix=(0.32, 0.30, 0.38), tail_df=4.5,
                           market="india", base_volume=1_600_000),
+    # --- MCX commodities: long session, trending, gap-prone at the 09:00 open.
+    # Quotes are INR per the contract's own unit (GOLD per 10g, SILVER per kg,
+    # CRUDEOIL per bbl, NATURALGAS per mmBtu, base metals per kg).
+    "GOLD": dict(start_price=72_000, regime_mix=(0.46, 0.18, 0.36), tail_df=5.0,
+                 market="mcx", base_volume=9_000),
+    "SILVER": dict(start_price=92_000, regime_mix=(0.44, 0.22, 0.34), tail_df=4.5,
+                   market="mcx", base_volume=11_000),
+    "CRUDEOIL": dict(start_price=5_800, regime_mix=(0.36, 0.28, 0.36), tail_df=4.5,
+                     market="mcx", base_volume=24_000),
+    "NATURALGAS": dict(start_price=235, regime_mix=(0.32, 0.32, 0.36), tail_df=4.0,
+                       market="mcx", base_volume=30_000),
+    "COPPER": dict(start_price=820, regime_mix=(0.38, 0.26, 0.36), tail_df=5.0,
+                   market="mcx", base_volume=18_000),
+    "ZINC": dict(start_price=270, regime_mix=(0.36, 0.28, 0.36), tail_df=5.0,
+                 market="mcx", base_volume=14_000),
+    "ALUMINIUM": dict(start_price=245, regime_mix=(0.36, 0.28, 0.36), tail_df=5.0,
+                      market="mcx", base_volume=9_000),
     # --- FX / metals: mean-reverting, tight ranges
     "EURUSD": dict(start_price=1.085, regime_mix=(0.20, 0.20, 0.60), tail_df=8.0,
                    market="forex", base_volume=1.2e8, wick_mult=0.4),
@@ -411,6 +429,7 @@ ASSET_CLASS_SCALE: Dict[str, Tuple[float, float]] = {
     "crypto": (1.00, 1.00),
     "us":     (0.42, 0.35),   # large-cap equities/ETFs
     "india":  (0.58, 0.45),   # higher-beta EM large caps
+    "mcx":    (0.38, 0.28),   # commodities: gold ~12%, crude ~30% annualised
     "forex":  (0.12, 0.15),   # majors: ~8-10% annualised vol
 }
 
@@ -418,6 +437,7 @@ ASSET_CLASS_SCALE: Dict[str, Tuple[float, float]] = {
 SESSION_HOURS: Dict[str, Tuple[int, int]] = {
     "us": (9, 15),       # 09:30-16:00 ET
     "india": (9, 15),    # 09:15-15:30 IST
+    "mcx": (9, 23),      # 09:00-23:30 IST - a long session, not an equity one
     "forex": (0, 23),    # 24h, but weekends still cut below
     "crypto": (0, 23),
 }

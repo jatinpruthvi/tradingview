@@ -429,6 +429,16 @@ class OpeningRangeBreakout(Strategy):
         "bias_slope_lookback": 5,
         #: optional index/market regime alignment (reads regime frame or _regime_dir)
         "market_filter": False,
+        #: optional causal breadth gate read from the ``_breadth`` column that
+        #: pipeline.run_study injects (share of the universe above its own
+        #: lookback-session EMA, known only after the previous session's close).
+        #: Longs need breadth >= breadth_min, shorts need breadth <= breadth_max.
+        #: Setting either without the column raises rather than silently not gating.
+        #: A bar whose breadth is undefined (the EMA warm-up) passes: failing closed
+        #: would delete the first `lookback` sessions of every run and look like a
+        #: filter that works.
+        "breadth_min": None,
+        "breadth_max": None,
     }
 
     grid: Dict[str, tuple] = {
@@ -549,6 +559,18 @@ class OpeningRangeBreakout(Strategy):
             self._causal_regime_dir(df, regime, starts, ends, rb)
             if p["market_filter"] else None
         )
+        breadth_min = p.get("breadth_min")
+        breadth_max = p.get("breadth_max")
+        breadth_arr = np.full(n, np.nan)
+        if breadth_min is not None or breadth_max is not None:
+            if "_breadth" not in df.columns:
+                raise ValueError(
+                    "breadth gate requested but the '_breadth' column is missing; run "
+                    "through pipeline.run_study (or screener.breadth.attach_breadth) so "
+                    "the universe breadth is computed - a gate that silently does "
+                    "nothing is worse than no gate"
+                )
+            breadth_arr = df["_breadth"].to_numpy(dtype="float64")
 
         sig = np.zeros(n)
         stop = np.full(n, np.nan)
@@ -620,6 +642,9 @@ class OpeningRangeBreakout(Strategy):
                         break
                     if reg_dir is not None and reg_dir[i] != 1:
                         break
+                    if (breadth_min is not None and np.isfinite(breadth_arr[i])
+                            and breadth_arr[i] < float(breadth_min)):
+                        break
                     base_stop = rmid if use_mid else rlo
                     stop_val = base_stop - buf * a_val
                     lim_val = rhi + limit_off * a_val if limit_entry else np.nan
@@ -643,6 +668,9 @@ class OpeningRangeBreakout(Strategy):
                     if trend_arr is not None and trend_arr[i] != -1:
                         break
                     if reg_dir is not None and reg_dir[i] != -1:
+                        break
+                    if (breadth_max is not None and np.isfinite(breadth_arr[i])
+                            and breadth_arr[i] > float(breadth_max)):
                         break
                     base_stop = rmid if use_mid else rhi
                     stop_val = base_stop + buf * a_val

@@ -1,0 +1,65 @@
+# Preset: MCX commodity intraday Opening Range Breakout
+#
+#   tvlab study    --market mcx_commodities --style intraday --config config/presets/mcx_orb.yaml --data-source csv
+#   tvlab variants --market mcx_commodities --style intraday --config config/presets/mcx_orb.yaml --data-source csv
+#
+# NOT VALIDATED. Nothing here has been measured on MCX data. The point of the
+# preset is to make the hypothesis scoreable with the right clock and the right
+# costs, so the first honest run produces a number instead of a story.
+#
+# What makes this an MCX rule rather than an NSE one:
+#   * the session opens at 09:00 IST, not 09:15, so the 3-bar range is
+#     09:00-09:15
+#   * the session closes at 23:30, so the exit is 23:25. The ORB default of
+#     15:25 would close the trade with eight hours of session left - a different
+#     hypothesis wearing the same name
+#   * futures short freely, so allow_short is on
+#   * costs are the MCX futures stack, not NSE cash-equity costs
+#
+# What is deliberately NOT set here: entry cutoffs, minimum range, chase caps,
+# confirm-on-close, stop mode. Those are variants, not structure. The NSE preset
+# carries them because they were measured there; carrying them to a market where
+# they were not measured would import an untested assumption as a default. Run
+# `tvlab variants --preset orb` to test them on MCX bars.
+#
+# The overnight gap is the interesting part. MCX opens after COMEX/CME have
+# traded a full US session and after the rupee has moved, so the 09:00 open
+# carries information the Indian cash open does not. Whether that makes the
+# opening range more or less tradeable is exactly what has not been measured.
+
+universe:
+  symbols:
+  - GOLD
+  - SILVER
+  - CRUDEOIL
+  - NATURALGAS
+  - COPPER
+  max_symbols: 5
+
+risk:
+  allow_short: true
+  max_open_positions: 3
+  max_correlated_positions: 2
+  daily_loss_limit_pct: 0.015
+
+costs:
+  fee_bps: 3.0
+  slippage_bps: 2.0
+
+timeframe:
+  execution: 5m
+  bias: 1d
+
+backtest:
+  max_bars_in_trade: null
+
+strategy:
+  name: orb
+  params_for: orb
+  params:
+    range_bars: 3
+    atr_period: 14
+    session_tz: "Asia/Kolkata"
+    exit_tod: "23:25"
+    allow_short: true
+    max_bars_in_trade: null

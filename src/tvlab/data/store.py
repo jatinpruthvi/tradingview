@@ -13,14 +13,17 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from ..config import AppConfig, REPO_ROOT
 from .base import (
     DataError,
+    normalise_market,
     resample,
     slice_range,
     timeframe_seconds,
@@ -41,7 +44,8 @@ log = logging.getLogger(__name__)
 #:
 #:   v2 - synthetic baskets share a per-asset-class market factor (correlation)
 #:   v3 - bias frames are native HTF bars, never forward-filled onto execution
-CACHE_SCHEMA_VERSION = "v3"
+#:   v4 - trailing partial bars stripped; intraday keys dated per session
+CACHE_SCHEMA_VERSION = "v4"
 
 #: Largest tolerated mean absolute percentage difference between a natively
 #: fetched higher-timeframe series and the same series resampled up from the
@@ -152,6 +156,13 @@ class DataStore:
             from .nse import YahooChartSource
 
             src = YahooChartSource(market=self.cfg.universe.market)
+        elif name == "dhan":
+            # PARKED (unverified against the live API): 5 years of intraday instead
+            # of Yahoo's 60 sessions; it refuses to run without
+            # TVLAB_DHAN_HISTORY_UNVERIFIED=1. See data/dhan_history.py.
+            from .dhan_history import DhanHistorySource
+
+            src = DhanHistorySource()
         elif name in ("nse_delivery", "nse-delivery", "delivery"):
             # Prices from the usual adjusted source; NSE's bhavcopy columns are
             # joined on top. Optional dependency, so it fails with an install
@@ -164,7 +175,7 @@ class DataStore:
             raise DataError(
                 f"unknown data source {name!r}. "
                 f"Options: synthetic, csv, ccxt, yfinance, tvscreener, nse, yahoo_chart, "
-                f"nse_delivery"
+                "nse_delivery, dhan (parked: needs TVLAB_DHAN_HISTORY_UNVERIFIED=1)"
             )
         self._sources[name] = src
         return src
@@ -206,6 +217,9 @@ class DataStore:
         src = self.source(source)
         df = src.fetch_ohlcv(symbol, timeframe, start=start, end=end, limit=limit)
         df = validate_ohlcv(df, symbol)
+        # A bar fetched mid-session carries the wall-clock second it was read
+        # (09:25:47 for a 5m bar). Keeping it poisons the exit fill and cur_r.
+        df = _strip_partial_trailing_bars(df, timeframe)
         df = slice_range(df, start, end, limit)
         if len(df) < 60:
             raise DataError(
@@ -388,6 +402,7 @@ class DataStore:
             str(self.cfg.universe.exchange), str(self.cfg.universe.market),
             str(self.cfg.data.synthetic_bars), str(self.cfg.data.synthetic_seed),
             self._source_identity(symbol, timeframe, src),
+            _intraday_cache_session(timeframe, self.cfg.universe.market),
         ])
         digest = hashlib.sha256(blob.encode()).hexdigest()[:16]
         safe = "".join(ch if ch.isalnum() else "_" for ch in str(symbol))[:40]
@@ -466,3 +481,65 @@ class _SyntheticAdapter:
     def list_symbols(self) -> List[str]:
         syms = list(self.cfg.universe.symbols)
         return syms or list(DEFAULT_BASKET)
+
+
+# ------------------------------------------------------------ partial-bar guard
+#: Daily-and-coarser timeframes have no intraday grid to test a bar against.
+_DAILY_TIMEFRAMES = {"1d", "1D", "d", "1w", "1W", "w", "1M", "M", "mo", "month"}
+
+
+def _is_intraday(timeframe: Optional[str]) -> bool:
+    tf = str(timeframe or "").strip()
+    return bool(tf) and tf not in _DAILY_TIMEFRAMES
+
+
+def _strip_partial_trailing_bars(df: pd.DataFrame, timeframe: Optional[str]) -> pd.DataFrame:
+    """Drop trailing bars whose timestamp is off the minute (a live partial bar).
+
+    Only *trailing* bars are considered, and only ones carrying seconds or
+    microseconds: a feed stamps an in-progress candle with the clock time of the
+    fetch, while every completed bar is on a whole minute. That is the artifact
+    this removes. A whole-minute partial bar (some feeds round) cannot be told
+    apart from a complete one and is left alone - documented, not guessed at.
+    """
+    if df is None or len(df) == 0 or not _is_intraday(timeframe):
+        return df
+    n = len(df)
+    while n > 1:
+        ts = df.index[n - 1]
+        if ts.second == 0 and ts.microsecond == 0 and ts.nanosecond == 0:
+            break
+        n -= 1
+    if n == len(df):
+        return df
+    out = df.iloc[:n].copy()
+    out.attrs.update(df.attrs)
+    log.info(
+        "stripped %d trailing partial bar(s) from %s %s (off-grid timestamp %s)",
+        len(df) - n, df.attrs.get("symbol", "?"), timeframe, df.index[-1],
+    )
+    return out
+
+
+#: Market class -> timezone whose midnight ends a session. Every other market
+#: class is dated in UTC; a continuously-trading one is not dated at all.
+#: MCX belongs here for the same reason NSE does: a 5m snapshot taken at 15:00
+#: IST is one session's data and must not be served as the next one's.
+_SESSION_TZ = {"india": "Asia/Kolkata", "mcx": "Asia/Kolkata"}
+
+
+def _intraday_cache_session(timeframe: Optional[str], market: str) -> str:
+    """Cache-key component that stops a mid-session snapshot serving tomorrow.
+
+    Daily and higher timeframes keep the empty string, so their keys are stable
+    across days as before. Neither is a continuously-trading market dated: a
+    crypto 4h bar belongs to no session, so a calendar date would only expire
+    the same continuous series at midnight and refetch it. A session date is
+    what stops an NSE 5m snapshot fetched at 11:00 being served as tomorrow's.
+    """
+    if not _is_intraday(timeframe):
+        return ""
+    cls = normalise_market(market)
+    if cls == "crypto":
+        return ""
+    return datetime.now(ZoneInfo(_SESSION_TZ.get(cls, "UTC"))).strftime("%Y-%m-%d")

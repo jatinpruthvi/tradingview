@@ -91,13 +91,16 @@ def test_variants_payload_credits_every_trial(monkeypatch):
     monkeypatch.setattr(V, "run_variants", lambda *a, **k: _variant_frame())
     p = _variants_payload(_cfg(), universe="config")
 
-    assert p["n_trials"] == 13
+    # The count must be whatever the suite actually runs - hard-coding it here is
+    # what let the panel understate the search after variants were added.
+    n_suite = len(V.orb_improvement_variants(session_tz="Asia/Kolkata"))
+    assert p["n_trials"] == n_suite
     assert p["n_rows"] == 2
     assert p["rows"][0]["variant"] == "baseline"
     # NaN is not JSON: a baseline has no delta, and that must arrive as null.
     assert p["rows"][0]["delta_ret_pct"] is None
     assert p["rows"][1]["delta_ret_pct"] == 1.4
-    assert "13" in p["note"] and "deflated Sharpe" in p["note"]
+    assert str(n_suite) in p["note"] and "deflated Sharpe" in p["note"]
 
 
 def test_the_variants_panel_reads_the_columns_the_api_sends(monkeypatch, script_body):

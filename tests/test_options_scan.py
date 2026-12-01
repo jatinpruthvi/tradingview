@@ -198,6 +198,7 @@ def test_cli_options_group_preserves_sweep_and_exposes_scan(monkeypatch):
                         lambda: ChainHttp(fetcher=lambda u, t: json.dumps({"expiryDates": []}).encode(), delay=0))
     res_scan = runner.invoke(cli, [
         "options", "scan", "--symbols", "RELIANCE", "--cached", "--json",
+        "--no-log",  # a test must not append to the forward log
     ])
     assert res_scan.exit_code == 0, res_scan.output
     payload = json.loads(res_scan.output)
@@ -275,8 +276,10 @@ def test_default_scan_prioritizes_nifty_chase_cap_and_cagr_columns():
 
     assert DEFAULT_OPTION_SCAN_SYMBOLS[0] == "NIFTY"
     cfg_rules = OptionFilterConfig()
-    assert cfg_rules.max_chase_ratio == 0.50
-    assert cfg_rules.stop_mode == "midpoint"
+    # Aligned to the measured rule (docs/SIGNAL_QUALITY_PLAN.md item 1): the
+    # preset's stop mode and the chase cap the limit-entry variant measured.
+    assert cfg_rules.max_chase_ratio == 0.75
+    assert cfg_rules.stop_mode == "midpoint_on_wide"
     assert cfg_rules.min_dte_index == 5
     assert cfg_rules.min_rv20_pct == 11.0
     assert cfg_rules.max_rv20_pct_index == 22.0

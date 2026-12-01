@@ -625,6 +625,33 @@ def default_option_sweep() -> List[OptionSimConfig]:
     ]
 
 
+def premium_exit_grid(
+    base: Optional[OptionSimConfig] = None,
+    stop_pcts: Sequence[float] = (0.25, 0.40, 0.60),
+    target_mults: Sequence[Optional[float]] = (1.5, 2.0, None),
+) -> List[OptionSimConfig]:
+    """The premium stop x target cross, one trial per cell.
+
+    ``premium_stop_pct`` and ``premium_target_mult`` are asserted defaults that
+    have never been measured, and they interact with the underlying stop: a
+    tighter underlying stop halves R, so an R-multiple target prints more often.
+    Nine cells on the same tickets; ``run_option_study`` feeds ``len(configs)`` to
+    the deflated Sharpe, so choosing the best cell is charged like any other search.
+    """
+    ref = base or OptionSimConfig()
+    out: List[OptionSimConfig] = []
+    for sp in stop_pcts:
+        for tm in target_mults:
+            label = "none" if tm is None else f"{float(tm):g}x"
+            out.append(replace(
+                ref,
+                premium_stop_pct=float(sp),
+                premium_target_mult=None if tm is None else float(tm),
+                name=f"stop{int(round(float(sp) * 100))}_tgt{label}",
+            ))
+    return out
+
+
 def run_option_study(
     cfg: AppConfig,
     symbols: Optional[List[str]] = None,

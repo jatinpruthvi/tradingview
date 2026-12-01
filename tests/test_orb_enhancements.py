@@ -282,3 +282,32 @@ def test_indian_orb_mis_preset_loads_and_variants_run():
     assert list(out["variant"]) == ["baseline", "confirm_close"]
     assert (out["trials"] == 2).all()
     assert len(orb_improvement_variants()) >= 10
+
+
+def test_a_failed_reference_leaves_the_deltas_unmeasured(monkeypatch):
+    """A delta against a missing reference is NaN, not a comparison with #2."""
+    import tvlab.variants as V
+
+    class _Study:
+        symbols = []
+
+        def __init__(self, ret):
+            self.portfolio_metrics = {
+                "total_return_pct": ret, "sharpe": ret, "profit_factor": ret,
+            }
+
+    def fake_study(cfg, **kwargs):
+        if cfg.costs.fee_bps == 99.0:
+            raise RuntimeError("the reference arm blew up")
+        return _Study(5.0)
+
+    monkeypatch.setattr(V, "run_study", fake_study)
+    cfg = load_config(market="indian_equities", style="intraday")
+    out = V.run_variants(cfg, [
+        VariantSpec("baseline", {"costs.fee_bps": 99.0}),
+        VariantSpec("confirm_close", {"strategy.name": "orb"}),
+    ], symbols=["RELIANCE.NS"])
+
+    assert list(out["variant"]) == ["baseline", "confirm_close"]
+    assert pd.isna(out.loc[1, "delta_ret_pct"]), \
+        "no reference number, so there is no lift to report"

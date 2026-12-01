@@ -155,6 +155,7 @@ def run_symbol(
     bias: Optional[pd.DataFrame] = None,
     regime: Optional[pd.DataFrame] = None,
     rs_mask: Optional[pd.DataFrame] = None,
+    breadth: Optional[pd.Series] = None,
 ) -> SymbolStudy:
     """Full single-symbol study."""
     store = store or DataStore(cfg)
@@ -176,6 +177,11 @@ def run_symbol(
             except Exception as exc:  # noqa: BLE001
                 log.warning("regime_symbol %s fetch failed (%s); continuing without regime", reg_sym, exc)
     regime = _slice_holdout(regime, holdout)
+
+    if breadth is not None and not breadth.empty:
+        from .screener.breadth import attach_breadth
+
+        df = attach_breadth(df, breadth, market=cfg.universe.market)
 
     sig = _call_signals(strat, df, bias, regime=regime)
     if rs_mask is not None and not rs_mask.empty:
@@ -322,6 +328,8 @@ def run_study(
     syms = syms[: cfg.universe.max_symbols] if cfg.universe.max_symbols else syms
 
     strat = build_strategy(cfg)
+    wants_breadth = (strat.params.get("breadth_min") is not None
+                     or strat.params.get("breadth_max") is not None)
     holdout = getattr(cfg.data, "holdout_start", None)
     timeframe = cfg.timeframe.execution
 
@@ -350,6 +358,25 @@ def run_study(
             top_pct=float(rs_pct),
         )
 
+    breadth_series: Optional[pd.Series] = None
+    if wants_breadth:
+        from .screener.breadth import breadth_by_session
+
+        if not preloaded:
+            # The frames are needed twice (for breadth, then each symbol's own
+            # study), so load them once and hand them to run_symbol below.
+            for sym in syms:
+                try:
+                    preloaded[sym] = _slice_holdout(
+                        store.ohlcv(sym, timeframe, source=source), holdout)
+                except Exception:  # noqa: BLE001 - breadth over whatever loaded
+                    continue
+        breadth_series = breadth_by_session(
+            preloaded,
+            lookback=int(cfg.universe.rs_lookback_sessions),
+            market=cfg.universe.market,
+        )
+
     studies: List[SymbolStudy] = []
     for sym in syms:
         try:
@@ -357,7 +384,7 @@ def run_study(
                 cfg, sym, store=store, strat=strat,
                 n_trials=n_trials, source=source,
                 df=preloaded.get(sym), regime=regime_df,
-                rs_mask=rs_masks.get(sym),
+                rs_mask=rs_masks.get(sym), breadth=breadth_series,
             ))
         except Exception as exc:  # noqa: BLE001 - one bad symbol must not kill the study
             log.warning("%s: study failed (%s: %s)", sym, type(exc).__name__, exc)

@@ -78,8 +78,16 @@ class OptionFilterConfig:
 
     min_range_pct: float = 0.005
     max_entry_tod: str = "11:30"
-    max_chase_ratio: Optional[float] = 0.50
-    stop_mode: str = "midpoint"
+    #: 0.75 is the value the `limit_entry_no_chase` variant measured. 0.50 was
+    #: never measured and vetoed breakouts the study kept - see
+    #: docs/SIGNAL_QUALITY_PLAN.md item 1.
+    max_chase_ratio: Optional[float] = 0.75
+    #: "midpoint_on_wide" is what config/presets/indian_orb_mis.yaml sets and what
+    #: the `midpoint_on_wide` variant measured. A pure "midpoint" stop halves R,
+    #: and every threshold in this class is expressed in R of this stop, so it is a
+    #: different rule: it now lives in the variant suite instead of being a silent
+    #: default. See item 1.
+    stop_mode: str = "midpoint_on_wide"
     confirm_close: bool = False
     min_entry_r: float = -0.25
     max_entry_r: float = 0.35
@@ -158,6 +166,7 @@ class OptionScanCandidate:
     opt_entry_low: Optional[float] = None
     opt_entry_high: Optional[float] = None
     opt_entry_limit: Optional[float] = None
+    opt_fill_status: Optional[str] = None   # "marketable" | "passive" | "unknown"
     entry_prem_stop: Optional[float] = None
     entry_prem_target: Optional[float] = None
     prev_delivery_pct: Optional[float] = None
@@ -210,6 +219,7 @@ def _compute_entry_exit_plan(
         "spot_entry_low": None, "spot_entry_high": None,
         "opt_entry_low": None, "opt_entry_high": None,
         "opt_entry_limit": None, "entry_prem_stop": None, "entry_prem_target": None,
+        "opt_fill_status": None,
     }
     if side not in (1, -1) or breakout_level is None or underlying_stop is None:
         return blank
@@ -252,11 +262,20 @@ def _compute_entry_exit_plan(
     else:
         entry_limit = _round_tick(ltp_f, tick)
 
+    # A passive limit only fills if the market comes to it. Reporting which kind
+    # of limit this is stops the plan from presenting an unfilled level as an
+    # achieved entry price (docs/SIGNAL_QUALITY_PLAN.md item 8).
+    if bid and ask and float(ask) > 0:
+        fill_status = "marketable" if entry_limit >= float(ask) - 1e-9 else "passive"
+    else:
+        fill_status = "unknown"
+
     return {
         "spot_entry_low": spot_low,
         "spot_entry_high": spot_high,
         "opt_entry_low": opt_low,
         "opt_entry_high": opt_high,
+        "opt_fill_status": fill_status,
         "opt_entry_limit": entry_limit,
         "entry_prem_stop": _round_tick(entry_limit * (1.0 - cfg.premium_stop_pct), tick),
         "entry_prem_target": _round_tick(entry_limit * cfg.premium_target_mult, tick),
@@ -633,6 +652,7 @@ def evaluate_option_candidate(
         opt_entry_low=plan["opt_entry_low"],
         opt_entry_high=plan["opt_entry_high"],
         opt_entry_limit=plan["opt_entry_limit"],
+        opt_fill_status=plan["opt_fill_status"],
         entry_prem_stop=plan["entry_prem_stop"],
         entry_prem_target=plan["entry_prem_target"],
         prev_delivery_pct=prev_delivery_pct,
@@ -849,7 +869,10 @@ def _stage1_scan_symbol(
     today_mask = idx_ist.normalize() == latest_day
     dft = df5[today_mask]
     if len(dft) < 4:
-        return None, "fewer than 4 bars in latest session"
+        return None, (
+            f"session has {len(dft)} bar(s): the opening range needs 4 "
+            f"(3 range bars + 1 to break them) - scan again after 09:30 IST"
+        )
 
     rhi = float(dft["high"].iloc[:3].max())
     rlo = float(dft["low"].iloc[:3].min())

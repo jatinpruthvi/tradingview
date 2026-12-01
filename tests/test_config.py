@@ -10,7 +10,7 @@ from tvlab.data.base import bars_per_year
 def fingerprint(cfg):
     return cfg.fingerprint()
 
-MARKETS = ("crypto", "indian_equities", "us_equities", "forex")
+MARKETS = ("crypto", "indian_equities", "mcx_commodities", "us_equities", "forex")
 STYLES = ("intraday", "swing", "position", "hft")
 
 
@@ -24,7 +24,7 @@ def test_every_market_style_combo_loads(market, style):
 
 @pytest.mark.parametrize("market,style", list(itertools.product(MARKETS, STYLES)))
 def test_risk_mandate_is_not_overridden_by_any_market(market, style):
-    """The conservative mandate must hold in all 16 combos.
+    """The conservative mandate must hold in every market/style combo.
 
     ``risk_per_trade``, ``max_drawdown_pct`` and ``max_leverage`` are hard
     requirements and may not vary. ``daily_loss_limit_pct`` is style-tuned, but

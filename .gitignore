@@ -11,6 +11,10 @@ data/cache/
 # Forward-collected option chain snapshots. Not a cache: NSE publishes no chain
 # history, so clearing this directory destroys the only copy of that record.
 data/option_chain/
+# Forward scan log: every candidate the live scan saw, with the vetoes that
+# removed it. Not a cache - it is the record `veto_audit` scores, so deleting it
+# destroys the only audit trail the filters have.
+data/scan_log.jsonl
 *.csv.gz
 !tests/fixtures/*.csv
 

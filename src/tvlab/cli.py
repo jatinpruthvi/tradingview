@@ -25,15 +25,17 @@ import logging
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import click
 import numpy as np
 import pandas as pd
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from .config import CONFIG_DIR, REPO_ROOT, AppConfig, load_config
+from .screener.scan_log import DEFAULT_SCAN_LOG, append_scan_log
 from .screener.universe import ENUMERABLE_SOURCES, resolve_universe
 
 console = Console()
@@ -161,7 +163,7 @@ def markets() -> None:
 @click.option("--symbols", default=None, help="comma-separated, overrides the config")
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
 @click.option("--timeframe", default=None)
 @click.option("--limit", type=int, default=None)
 @click.option("--export", type=click.Path(path_type=Path), default=None,
@@ -277,7 +279,7 @@ def _measured_win_rate(cfg: AppConfig, strategy_name: Optional[str]) -> Optional
 @click.option("--symbols", default=None)
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
 @click.option("--timeframe", default=None)
 @click.option("--top", type=int, default=10, help="how many candidates to show")
 @click.option("--max-breakeven", type=float, default=0.60, show_default=True,
@@ -1068,7 +1070,7 @@ def review_journal(market, style, config, set_pairs, data_source, timeframe,
 @click.option("--symbols", default=None)
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
 @click.option("--screener", is_flag=True,
               help="build the universe from the TradingView screener first")
 @click.option("--timeframe", default=None)
@@ -1214,7 +1216,7 @@ def scan(market, style, config, set_pairs, symbols, data_source, screener, timef
 @click.option("--strategy", "strategy_name", default=None)
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
 @click.option("--timeframe", default=None)
 @click.option("--limit", type=int, default=None)
 @click.option("--out", type=click.Path(path_type=Path), default=None)
@@ -1272,7 +1274,7 @@ def backtest(market, style, config, set_pairs, symbols, strategy_name, data_sour
 @click.option("--strategy", "strategy_name", default=None)
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
 @click.option("--out", type=click.Path(path_type=Path), default=None)
 @click.option("--no-walk-forward", is_flag=True)
 @click.option("--no-monte-carlo", is_flag=True)
@@ -1377,7 +1379,7 @@ def study(market, style, config, set_pairs, symbols, strategy_name, data_source,
 @click.option("--symbols", default=None)
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
 @click.option("--strategies", default=None,
               help="comma-separated; default is all registered")
 def compare(market, style, config, set_pairs, symbols, data_source, strategies) -> None:
@@ -1445,7 +1447,7 @@ def compare(market, style, config, set_pairs, symbols, data_source, strategies) 
 @click.option("--symbols", default=None)
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
 @click.option("--preset", type=click.Choice(["orb"]), default="orb", show_default=True,
               help="built-in variant suite to evaluate")
 @click.option("--walk-forward", is_flag=True, help="also score primary symbol OOS walk-forward")
@@ -1454,12 +1456,14 @@ def compare(market, style, config, set_pairs, symbols, data_source, strategies) 
 def variants(market, style, config, set_pairs, symbols, data_source, preset,
              walk_forward, out) -> None:
     """Run controlled strategy variants on identical data with DSR trial correction."""
+    from .data.base import market_session
     from .variants import orb_improvement_variants, run_variants
 
     cfg = _cfg(market, style, config, set_pairs, data_source)
     syms = _symbols_arg(cfg, symbols)
-    sess_tz = "Asia/Kolkata" if cfg.universe.market == "indian_equities" else None
-    specs = orb_improvement_variants(session_tz=sess_tz) if preset == "orb" else []
+    sess_tz, exit_tod = market_session(cfg.universe.market)
+    specs = (orb_improvement_variants(session_tz=sess_tz, exit_tod=exit_tod)
+             if preset == "orb" else [])
 
     with console.status(f"running {len(specs)} {preset} variants across {len(syms)} symbol(s)..."):
         df = run_variants(cfg, specs, symbols=syms, source=data_source,
@@ -1469,14 +1473,24 @@ def variants(market, style, config, set_pairs, symbols, data_source, preset,
         out.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(out, index=False)
 
-    t = Table(title=f"Variant study ({preset}) - {cfg.universe.market} {cfg.timeframe.execution} "
-                    f"[{len(specs)} trials]")
     display_cols = [c for c in df.columns if c != "description"]
-    for col in display_cols:
-        t.add_column(str(col), justify="left" if col in ("variant", "wf_windows", "error") else "right")
-    for _, row in df.iterrows():
-        t.add_row(*[_cell(row[c]) for c in display_cols])
-    console.print(t)
+    # A variant table is one label plus a dozen numbers. Diagnostics go first,
+    # then the derived ratios, then the deltas; trades and fees survive longest
+    # because a return nobody paid for is not a return. Ties drop right to left.
+    drop_rank = {
+        "wf_windows": 4, "oos_return_pct": 4, "trials": 4, "error": 4,
+        "delta_pf": 3, "profit_factor": 3, "avg_r": 3, "win_rate": 3,
+        "delta_sharpe": 2, "delta_ret_pct": 2,
+        "max_dd_pct": 1, "dsr": 1,
+    }
+    _print_fitted(
+        f"Variant study ({preset}) - {cfg.universe.market} {cfg.timeframe.execution} "
+        f"[{len(specs)} trials]",
+        [(str(c), "left" if c in ("variant", "wf_windows", "error") else "right",
+          drop_rank.get(str(c), 0)) for c in display_cols],
+        [[_cell(row[c]) for c in display_cols] for _, row in df.iterrows()],
+        hint="`--out FILE` writes every column",
+    )
     console.print("\n[dim]All DSR values are penalized for the full variant trial count "
                   f"(N={len(specs)}). Keep only variants that improve OOS / DSR in isolation.[/dim]")
 
@@ -1491,10 +1505,10 @@ def variants(market, style, config, set_pairs, symbols, data_source, preset,
 @click.option("--strategy", "strategy_name", default="orb", show_default=True)
 @click.option("--data-source", default=None,
               type=click.Choice(["synthetic", "csv", "ccxt", "yfinance", "tvscreener",
-                                  "nse", "yahoo_chart", "nse_delivery"]))
-@click.option("--max-chase", type=float, default=0.50, show_default=True,
+                                  "nse", "yahoo_chart", "nse_delivery", "dhan"]))
+@click.option("--max-chase", type=float, default=0.75, show_default=True,
               help="ORB breakout chase cap as multiple of opening range width (0 disables)")
-@click.option("--stop-mode", default="midpoint", show_default=True,
+@click.option("--stop-mode", default="midpoint_on_wide", show_default=True,
               type=click.Choice(["opposite", "midpoint", "midpoint_on_wide"]),
               help="ORB underlying stop mode (midpoint cuts failed breakouts earlier)")
 @click.option("--no-htf", is_flag=True, help="disable daily HTF trend alignment on ORB")
@@ -1506,10 +1520,12 @@ def variants(market, style, config, set_pairs, symbols, data_source, preset,
               help="attach NSE delivery % so delivery-filtered sweeps activate")
 @click.option("--out", type=click.Path(path_type=Path), default=None,
               help="optional CSV path to save the option sweep table")
+@click.option("--premium-grid", is_flag=True,
+              help="run the 3x3 premium stop/target grid as 9 separate trials")
 @click.pass_context
 def options_cmd(ctx, market, style, config, set_pairs, symbols, strategy_name,
                 data_source, max_chase, stop_mode, no_htf, risk_pct, capital,
-                include_delivery, out) -> None:
+                include_delivery, premium_grid, out) -> None:
     """Black-Scholes option-buying sweep and live CE/PE scanner."""
     if ctx.invoked_subcommand is not None:
         return
@@ -1534,7 +1550,11 @@ def options_cmd(ctx, market, style, config, set_pairs, symbols, strategy_name,
     syms = _symbols_arg(cfg, symbols)
 
     with console.status(f"simulating option-buying sweep on {len(syms)} symbol(s)..."):
-        df = run_option_study(cfg, symbols=syms, source=data_source, include_delivery=include_delivery)
+        from .backtest.options_sim import premium_exit_grid
+
+        configs = premium_exit_grid() if premium_grid else None
+        df = run_option_study(cfg, symbols=syms, source=data_source,
+                              include_delivery=include_delivery, configs=configs)
 
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -2331,9 +2351,9 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
               help="opt-in rule 6: veto names with yesterday delivery % above this cap")
 @click.option("--losing-time-stop", type=float, default=0.0, show_default=True,
               help="opt-in fraction of remaining session after which losing options exit early")
-@click.option("--max-chase", type=float, default=0.50, show_default=True,
+@click.option("--max-chase", type=float, default=0.75, show_default=True,
               help="ORB breakout-bar chase cap as multiple of opening range width (0 disables)")
-@click.option("--stop-mode", default="midpoint", show_default=True,
+@click.option("--stop-mode", default="midpoint_on_wide", show_default=True,
               type=click.Choice(["opposite", "midpoint", "midpoint_on_wide"]),
               help="ORB underlying stop mode")
 @click.option("--min-dte-index", type=int, default=5, show_default=True,
@@ -2361,13 +2381,19 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
 @click.option("--no-delivery", is_flag=True, help="skip prior-session NSE delivery % lookup")
 @click.option("--cached", is_flag=True, help="reuse cached 5m/1d bars instead of live fetch")
 @click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@click.option("--log", "log_to", type=click.Path(path_type=Path),
+              default=DEFAULT_SCAN_LOG, show_default=False,
+              help="append every candidate (approved or vetoed) to this JSONL forward log "
+                   "(default: data/scan_log.jsonl under the repo root)")
+@click.option("--no-log", is_flag=True, help="do not write the forward scan log")
 @_catch_data_error
 def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
                  no_htf, min_vol, min_oi, max_spread, max_iv_rv, min_top_lots,
                  max_cost_pct, max_delivery, losing_time_stop, max_chase,
                  stop_mode, min_dte_index, min_rv20, max_idx_rv20, engine,
                  confirm_close, risk_pct, max_prem_pct, capital,
-                 chain_source, top_fo, no_delivery, cached, as_json) -> None:
+                 chain_source, top_fo, no_delivery, cached, as_json,
+                 log_to, no_log) -> None:
     """Scan live NSE F&O stocks and NIFTY for option-buying setups."""
     import json as _json
 
@@ -2405,6 +2431,14 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
             chain_source=chain_source, signal_engine=engine,
             top_fo=0 if cached else top_fo,
         )
+
+    if not no_log and rows:
+        n_logged = append_scan_log(log_to, rows)
+        if n_logged and not as_json:
+            console.print(
+                f"[dim]{n_logged} candidate row(s) appended to {log_to} - "
+                f"`veto_audit` scores these against forward returns later[/dim]"
+            )
 
     if as_json:
         click.echo(_json.dumps({
@@ -2444,29 +2478,31 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
             return "-"
         return f"{prefix}{lo:,.2f}-{hi:,.2f}"
 
-    t = Table(title=f"Approved option-buying picks ({len(approved)}/{len(rows)})")
-    for col, just, nw in (
-        ("symbol", "left", True), ("action", "center", True), ("contract", "left", True),
-        ("opt_ltp (bid/ask)", "right", True), ("buy_limit", "right", True),
-        ("delta", "right", True), ("iv/rv", "right", True),
-        ("spread%", "right", True), ("curR", "right", True),
-        ("spot_stop", "right", True), ("prem_stop", "right", True), ("prem_tgt", "right", True),
-        ("lots(depth)", "right", True), ("cost%", "right", True),
-    ):
-        t.add_column(col, justify=just, no_wrap=nw)
+    cols = (
+        ("symbol", "left", 0), ("action", "center", 0), ("contract", "left", 0),
+        ("opt_ltp (bid/ask)", "right", 0), ("buy_limit", "right", 0),
+        ("delta", "right", 1), ("iv/rv", "right", 1),
+        ("spread%", "right", 1), ("curR", "right", 0),
+        ("spot_stop", "right", 2), ("prem_stop", "right", 1), ("prem_tgt", "right", 2),
+        ("lots(depth)", "right", 3), ("cost%", "right", 3),
+    )
+    body = []
     for r in approved:
         sym_lbl = r.symbol if getattr(r, "setup", "ORB") == "ORB" else f"{r.symbol} ({r.setup})"
         sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
         tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
-        t.add_row(
+        body.append([
             sym_lbl, f"[bold green]{r.action}[/bold green]", _contract_lbl(r),
             _opt_price_lbl(r), _cell(r.opt_entry_limit),
             _cell(r.delta), _cell(r.iv_rv_ratio),
             _cell(r.spread_pct), _pct(r.cur_r),
             _cell(r.underlying_stop), _cell(sl_px), _cell(tp_px),
             _lots_depth_lbl(r), _cell(r.cost_pct_of_prem),
-        )
-    console.print(t)
+        ])
+    _print_fitted(
+        f"Approved option-buying picks ({len(approved)}/{len(rows)})", cols, body,
+        hint="`--json` prints every field",
+    )
 
     if approved:
         console.print("\n[green]Execution Plan (Approved):[/green]")
@@ -2479,27 +2515,28 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
                 f"BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} (zone ₹{_zone_lbl(r.opt_entry_low, r.opt_entry_high)}, "
                 f"spot {_zone_lbl(r.spot_entry_low, r.spot_entry_high)}){lots_txt} | "
                 f"EXIT: SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST"
+                f" | limit: {r.opt_fill_status or 'unknown'}"
             )
 
     if vetoed:
-        vt = Table(title="Filtered / vetoed candidates (with contract & option price)")
-        for col, just, nw in (
-            ("symbol", "left", True), ("action", "center", True), ("contract", "left", True),
-            ("opt_ltp", "right", True), ("buy_limit", "right", True),
-            ("prem_stop", "right", True), ("prem_tgt", "right", True),
-            ("curR", "right", True), ("iv/rv", "right", True), ("vetoes", "left", False),
-        ):
-            vt.add_column(col, justify=just, no_wrap=nw)
+        cols = (
+            ("symbol", "left", 0), ("action", "center", 0), ("contract", "left", 0),
+            ("opt_ltp", "right", 0), ("buy_limit", "right", 0),
+            ("prem_stop", "right", 2), ("prem_tgt", "right", 2),
+            ("curR", "right", 1), ("iv/rv", "right", 2), ("vetoes", "left", -1),
+        )
+        body = []
         for r in vetoed:
             sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
             tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
-            vt.add_row(
+            body.append([
                 r.symbol, r.action, _contract_lbl(r),
                 _cell(r.option_ltp), _cell(r.opt_entry_limit),
                 _cell(sl_px), _cell(tp_px),
                 _pct(r.cur_r), _cell(r.iv_rv_ratio), ", ".join(r.vetoes),
-            )
-        console.print(vt)
+            ])
+        _print_fitted("Filtered / vetoed candidates (with contract & option price)",
+                      cols, body, hint="`--json` prints every field", wrap=("vetoes",))
     if not approved:
         near_miss = [
             r for r in vetoed
@@ -2518,6 +2555,7 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
                     f"BUY LIMIT on pullback @ ₹{_cell(r.opt_entry_limit)} (opt zone ₹{_zone_lbl(r.opt_entry_low, r.opt_entry_high)}, "
                     f"spot {_zone_lbl(r.spot_entry_low, r.spot_entry_high)}) | "
                     f"EXIT: SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST"
+                f" | limit: {r.opt_fill_status or 'unknown'}"
                 )
     if errors:
         console.print(f"[yellow]errors ({len(errors)}): {errors}[/yellow]")
@@ -2545,6 +2583,70 @@ def _cell(v: Any) -> str:
     if isinstance(v, (np.floating,)):
         return "-" if not np.isfinite(v) else f"{float(v):,.3f}"
     return str(v)
+
+
+def _text_width(text: str) -> int:
+    """Rendered width of a cell; markup such as ``[bold]`` takes no columns."""
+    return len(Text.from_markup(text).plain)
+
+
+def _print_fitted(
+    title: str,
+    columns: Sequence[Tuple[str, str, int]],
+    rows: Sequence[Sequence[str]],
+    *,
+    hint: str,
+    wrap: Sequence[str] = (),
+) -> None:
+    """Print a table that stays readable at the terminal's real width.
+
+    Rich can only wrap or truncate a table wider than the console, and numeric
+    columns have to be ``no_wrap`` (a wrapped "1.17" splits into two rows), so it
+    truncates every cell at once: a 14-column scan table at 80 columns renders as
+    "co…". Each column therefore carries a drop rank. The highest rank goes
+    first, and the table sheds columns until it fits rather than shredding all of
+    them; rank 0 columns are dropped only as a last resort, right to left, and a
+    negative rank never drops. ``wrap`` names columns allowed to wrap - long
+    prose such as the veto list - are counted at their longest unbreakable
+    piece, so they absorb the squeeze instead of pushing neighbours out.
+    """
+    def _natural(index: int, name: str) -> int:
+        """Width of the widest cell; a folding column counts its longest piece."""
+        cells = [row[index] for row in rows]
+        if name in wrap:
+            # rich breaks on spaces, so the ', '-joined items are the units it
+            # cannot split: more of them breaks the list over lines, it does not
+            # widen the column.
+            cells = [piece for cell in cells for piece in cell.split(', ')]
+        return max([_text_width(name)] + [_text_width(c) for c in cells])
+
+    natural = [_natural(i, c[0]) for i, c in enumerate(columns)]
+    hidden: List[str] = []
+    while True:
+        shown = [i for i, c in enumerate(columns) if c[0] not in hidden]
+        if len(shown) <= 1:
+            break
+        # rich pads each column by one space either side and draws a border
+        # between columns and at both edges.
+        if sum(natural[i] + 2 for i in shown) + len(shown) + 1 <= console.width:
+            break
+        droppable = [i for i in shown if columns[i][2] >= 0]
+        if not droppable:
+            break
+        # a negative rank never drops; ties drop from the right
+        hidden.append(columns[max(reversed(droppable), key=lambda i: columns[i][2])][0])
+    t = Table(title=title)
+    for name, justify, _rank in columns:
+        if name not in hidden:
+            # a long token such as "low_option_volume(1826<3000)" has no space
+            # to break on, so fold it rather than truncate the veto list.
+            t.add_column(name, justify=justify, no_wrap=name not in wrap,
+                         overflow="fold" if name in wrap else "ellipsis")
+    for row in rows:
+        t.add_row(*[cell for cell, col in zip(row, columns) if col[0] not in hidden])
+    console.print(t)
+    if hidden:
+        console.print(f"[dim]{console.width} columns: hid {', '.join(hidden)}; {hint}[/dim]")
 
 
 def main() -> None:

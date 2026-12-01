@@ -1,7 +1,7 @@
 # tvlab — a trading research workbench that tries to prove you wrong
 
 Multi-market, config-driven backtesting, validation, screening and a live
-lightweight-charts dashboard. One engine, 4 markets × 4 trading styles = 16
+lightweight-charts dashboard. One engine, 5 markets × 4 trading styles = 20
 selectable combinations, conservative risk mandate enforced in code.
 
 ---
@@ -433,8 +433,28 @@ pip install -r requirements-optional.txt     # ccxt, yfinance, pynesys-pynecore
 | crypto | `ccxt` | `tvlab study --market crypto --style swing --data-source ccxt` |
 | us_equities | `yfinance` | `tvlab study --market us_equities --style swing --data-source yfinance` |
 | indian_equities | `nse` | `tvlab study --market indian_equities --style swing --data-source nse` |
+| indian_equities intraday | `dhan` (parked) | `tvlab study --market indian_equities --style intraday --data-source dhan` - ~5 years of 5m instead of Yahoo's 60 sessions, but the payload parser has never seen a live response: the source refuses to construct without `TVLAB_DHAN_HISTORY_UNVERIFIED=1`. Needs `DHAN_CLIENT_ID` / `DHAN_ACCESS_TOKEN`. See `docs/SIGNAL_QUALITY_PLAN.md` item 3 |
 | forex | `yfinance` | `tvlab study --market forex --style swing --data-source yfinance` |
+| mcx_commodities | `csv` (no free endpoint) | `tvlab study --market mcx_commodities --style intraday --config config/presets/mcx_orb.yaml --data-source csv` - MCX futures run 09:00-23:30 IST and are not on Yahoo, NSE or ccxt, so the bars come from your broker as `<SYMBOL>.csv` in `data/live`. See `docs/MCX_COMMODITIES.md` |
 | any | your own files | `tvlab study --data-source csv` after `tvlab data --export data/live` |
+
+### Signal quality: what is measured, and what only looks measured
+
+`docs/SIGNAL_QUALITY_PLAN.md` tracks eight changes that make the live screen agree
+with the research, and that turn the filters into something scoreable:
+
+```
+tvlab options scan --log data/scan_log.jsonl    # every candidate + its vetoes, forward
+tvlab options --premium-grid                   # 3x3 premium stop/target, 9 trials
+tvlab variants --config config/presets/indian_orb_mis.yaml   # now includes
+                                               # midpoint_stop and breadth_aligned
+```
+
+Two of them change behaviour and are worth knowing about: `options scan` now
+defaults to the stop mode and chase cap the variant suite actually measured
+(`midpoint_on_wide`, 0.75) instead of an unmeasured `midpoint`, and intraday frames
+lose their trailing partial bar before they are cached - a bar stamped 09:25:47 is a
+candle still being written, and using it moved the exit fill by minutes.
 
 ### Fetching once, then studying offline
 
@@ -646,12 +666,12 @@ the browser only renders.
 | **Scan** | every symbol's current state: trend, ADX, RSI, ATR%, sweep age, zone, signal |
 | **Journal** | what past shortlists actually did, scored in R |
 | **Backtest** | equity, KPIs, per-symbol rows, exit/setup breakdown, and the latest study report |
-| **Variants** | the ORB hypothesis suite on one identical sample: per-variant metrics, deltas against baseline, and every DSR penalised for all 13 trials |
+| **Variants** | the ORB hypothesis suite on one identical sample: per-variant metrics, deltas against baseline, and every DSR penalised for every trial in the suite (15 at the time of writing) |
 | **Options** | Black-Scholes long-Call/Put sweep over the strategy's bar signals, with the model's assumptions printed above the table |
 | **Chain** | the live NSE LTP Calculator read-out (S/R walls, WTT/WTB shifting, COA, EOR/EOS), a Call/Put read-out that turns those levels into a leg with a trigger and an invalidation, and the forward-collected panel it accumulates into |
 
 Variants and options are studies, not scans, so they run as background jobs and are
-started by a button rather than on tab open - thirteen full studies take a minute or
+started by a button rather than on tab open - fifteen full studies take a minute or
 two. Recording an LTP snapshot is a **POST** (`POST /api/chain/ltp`): the panel is
 forward-collected and NSE publishes no history, so a polling browser must not be able
 to append to it by reloading a page. The read-only `GET` returns the same rows and

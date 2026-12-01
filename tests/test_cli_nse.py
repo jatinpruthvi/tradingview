@@ -248,8 +248,9 @@ def test_universe_suggests_the_next_command(runner, fake_nse):
 
 def test_holidays_lists_upcoming_days(runner, fake_nse):
     out = runner.invoke(cli, ["nse", "holidays", "--days", "400"]).output
-    assert "2026-11-26" in out and "Thursday" in out
-    assert "2026-12-25" in out
+    # Anchored on a date that stays in the future as the fixture ages: the old
+    # 2026-11-26 anchor silently became a *past* date and stopped being "upcoming".
+    assert "2026-12-25" in out and "Friday" in out
 
 
 def test_holidays_handles_a_clear_calendar(runner, fake_nse, monkeypatch):
@@ -282,3 +283,23 @@ def test_an_unreachable_host_is_a_message_not_a_traceback(runner, monkeypatch):
     assert "undocumented public endpoints" in out, "should explain why and what to do"
     assert res.exception is None or isinstance(res.exception, SystemExit), \
         "the DataError must be caught, not propagated"
+
+
+def test_wide_table_drops_columns_instead_of_shredding_every_cell(monkeypatch):
+    """A 13-column table at 80 columns used to render every cell as a stub."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    buf = StringIO()
+    monkeypatch.setattr(cli_mod, "console",
+                        Console(width=80, file=buf, force_terminal=False))
+    columns = [(f"column_{i}", "right", 3 if i > 3 else 0) for i in range(13)]
+    rows = [[f"value{i}" for i in range(13)]]
+
+    cli_mod._print_fitted("wide", columns, rows, hint="--out writes every column")
+    out = buf.getvalue()
+
+    assert "…" not in out, "cells must not be truncated to ellipses"
+    assert "value0" in out
+    assert "hid " in out, "the reader has to be told which columns are missing"

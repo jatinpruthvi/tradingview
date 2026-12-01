@@ -295,13 +295,17 @@ MARKET_HOURS_PER_YEAR: Dict[str, float] = {
     "crypto": 24.0 * 365,        # 8760 - trades continuously
     "us": 6.5 * 252,             # 1638 - 09:30-16:00 ET
     "india": 6.25 * 252,         # 1575 - 09:15-15:30 IST
+    # MCX futures trade 09:00-23:30 IST, 14.5h a session: 3654 a year. Using
+    # the NSE cash session here would understate annualised vol (and so
+    # Sharpe, Sortino and CAGR) by sqrt(2.3) ~= 1.52 on every MCX result.
+    "mcx": 14.5 * 252,           # 3654 - 09:00-23:30 IST commodities
     "forex": 24.0 * 5 * 52,      # 6240 - 24h Sunday open to Friday close
 }
 
 #: Trading days per year, used for daily-and-coarser bars where the session
 #: length is irrelevant.
 MARKET_DAYS_PER_YEAR: Dict[str, float] = {
-    "crypto": 365.0, "us": 252.0, "india": 252.0, "forex": 260.0,
+    "crypto": 365.0, "us": 252.0, "india": 252.0, "mcx": 252.0, "forex": 260.0,
 }
 
 #: config/market names -> the short keys above. The universe config uses long
@@ -310,7 +314,13 @@ _MARKET_ALIASES: Dict[str, str] = {
     "crypto": "crypto",
     "us": "us", "us_equities": "us", "america": "us", "us_stock": "us",
     "india": "india", "indian_equities": "india", "india_equities": "india",
-    "forex": "forex", "fx": "forex", "metals": "forex", "commodities": "forex",
+    "forex": "forex", "fx": "forex", "metals": "forex",
+    # "commodities" used to resolve to forex because the only commodity in the
+    # repo was XAUUSD. There is an actual exchange-traded commodity market now,
+    # with a 09:00-23:30 session and a different annualisation, so the bare
+    # word must not keep meaning the FX panel. Spot metals stay "forex".
+    "mcx": "mcx", "mcx_commodities": "mcx", "commodity": "mcx",
+    "commodities": "mcx",
 }
 
 
@@ -318,6 +328,28 @@ def normalise_market(market: Optional[str]) -> str:
     """Map any market spelling used in this repo onto a canonical key."""
     key = str(market or "crypto").strip().lower()
     return _MARKET_ALIASES.get(key, "crypto" if "crypto" in key else "us")
+
+
+#: Market class -> (session timezone, last time-of-day a session strategy must
+#: be flat by). A clock-anchored rule needs BOTH: the timezone alone still exits
+#: an MCX breakout at the NSE close, and the close alone reads a UTC index in the
+#: wrong zone. A market absent from this table has no session anchor, which is
+#: correct for 24/7 crypto and wrong for every exchange with opening hours.
+MARKET_SESSIONS: Dict[str, Tuple[str, str]] = {
+    "india": ("Asia/Kolkata", "15:25"),
+    "mcx": ("Asia/Kolkata", "23:25"),
+}
+
+
+def market_session(market: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """``(session_tz, exit_tod)`` for a market, or ``(None, None)`` if it has none.
+
+    This is the one place that knows an MCX session ends at 23:25 and an NSE one
+    at 15:25. Both front ends used to test ``market == "indian_equities"`` inline,
+    so adding a market silently gave it no clock - and an ORB with no clock exits
+    at its 15:25 default, which on MCX is the middle of the session.
+    """
+    return MARKET_SESSIONS.get(normalise_market(market), (None, None))
 
 
 def bars_per_year(timeframe: str, market: str = "crypto") -> float:

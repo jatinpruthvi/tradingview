@@ -1,0 +1,90 @@
+# mcx_commodities market profile
+#
+# MCX (Multi Commodity Exchange, Mumbai): exchange-traded futures on bullion,
+# energy and base metals, quoted in INR. This is NOT the spot-metals market in
+# forex.yaml (XAUUSD), and it must not be annualised like one: the session runs
+# 09:00-23:30 IST, about 14.5 hours, so a 5m bar occurs ~3,654 times a year
+# rather than the ~1,575 of an NSE cash session. `data/base.py` carries that
+# mapping; `market_session()` carries the 23:25 exit.
+#
+# Layered on top of config/default.yaml, then config/styles/<style>.yaml.
+#
+# ---------------------------------------------------------------------------
+# DATA: there is no free MCX endpoint in this repo.
+# ---------------------------------------------------------------------------
+# NSE's API, Yahoo and ccxt do not serve MCX contracts. The routes that do:
+#
+#   1. Export bars from your broker or terminal into data/live/ as
+#      <SYMBOL>.csv (or .parquet). That is what `data.source: csv` reads, and
+#      data/live is the default `data.csv_root`, so the two line up.
+#   2. Dhan's MCX_COMM segment, once the parked Dhan history source is verified
+#      (docs/SIGNAL_QUALITY_PLAN.md item 3). It is parked because its payload
+#      parser has never seen a live response. Do not enable it blind.
+#
+# The default source is csv rather than synthetic on purpose. A synthetic
+# commodity series measures this repo's generator, and a study that quietly does
+# that is worse than one that says "no bars here".
+#
+# ---------------------------------------------------------------------------
+# CONTRACTS: a futures series is not a continuous series
+# ---------------------------------------------------------------------------
+# MCX contracts expire monthly, so a stitched multi-year file contains roll gaps
+# that a breakout rule will trade as if they were real moves. Keep one file per
+# contract, or build the continuous series yourself with explicit rolls, and
+# know which of the two you are measuring.
+#
+# The names below are underlyings, not contracts - they are the filename stems
+# this config expects. Rename them to your export's stems if they differ.
+#
+# Agri commodities (mentha oil, cotton, cardamom) close at 17:00 IST instead of
+# 23:30, so they do not belong in a universe traded with one session close. They
+# are deliberately absent; a 17:00 close needs its own `exit_tod`, not a shared
+# one.
+universe:
+  market: mcx_commodities
+  exchange: MCX
+  quote_currency: INR
+  symbols:
+  - GOLD          # bullion, 1 kg
+  - SILVER        # bullion, 30 kg
+  - CRUDEOIL      # energy, 100 bbl
+  - NATURALGAS    # energy, 1250 mmBtu
+  - COPPER        # base metal, 2500 kg
+  - ZINC
+  - ALUMINIUM
+  - LEAD
+  - NICKEL
+  min_quote_volume: 0
+  max_symbols: 9
+risk:
+  # Precious metals, base metals and energy are three cycles, not nine bets.
+  # 0.55 pairs GOLD with SILVER and the LME complex with itself, without
+  # declaring crude and gold the same trade. Lower than crypto's 0.6 because a
+  # gold/silver pair is more diversifying than two large-cap alts.
+  correlation_threshold: 0.55
+  # Futures need no stock borrow and no F&O approval to short, so the constraint
+  # that makes NSE cash long-only does not exist here.
+  allow_short: true
+  max_leverage: 1.0
+  max_open_positions: 4
+costs:
+  # Per side, as basis points of notional. Roughly: brokerage ~0.3 + CTT 0.5
+  # (sell side, 0.01% on non-agri futures) + exchange txn ~0.13 + GST and stamp
+  # ~0.1 = ~1.0-1.3 bp statutory, plus half a tick of spread (~1-2 bp depending
+  # on contract size and price).
+  #
+  # MCX spreads widen sharply after ~19:00 IST and in the 23:00 hour, so the
+  # slippage figure is the optimistic end of the range for a night session. Run
+  # `cost_sensitivity` before believing any intraday MCX number.
+  fee_bps: 3.0
+  slippage_bps: 2.0
+data:
+  # csv, not the synthetic default. There is no free MCX endpoint, and a
+  # synthetic commodity series measures the generator - the loud "no bars at
+  # data/live" is the honest answer, not a green table.
+  source: csv
+
+fundamentals:
+  # A futures contract has no earnings date, book value or market cap. The gate
+  # that matters is the contract roll, which is a data problem, not this one.
+  enabled: false

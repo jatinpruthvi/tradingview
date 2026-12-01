@@ -21,24 +21,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "config"
 
-#: bars per year, used for annualising Sharpe/Sortino/CAGR
-PERIODS_PER_YEAR: Dict[str, float] = {
-    "1m": 525_600,   # 24/7 (crypto). Equity markets: use sessions_per_year below.
-    "3m": 175_200,
-    "5m": 105_120,
-    "15m": 35_040,
-    "30m": 17_520,
-    "1h": 8_760,
-    "2h": 4_380,
-    "4h": 2_190,
-    "6h": 1_460,
-    "8h": 1_095,
-    "12h": 730,
-    "1d": 365,
-    "1D": 365,
-    "1w": 52,
-}
-
 
 @dataclass(frozen=True)
 class RiskConfig:
@@ -204,10 +186,12 @@ class OutputConfig:
 class FundamentalsConfig:
     """Fundamental gates, applied *on top of* the cost-aware technical ranking.
 
-    Off by default. Two of the four markets have no meaningful fundamentals at all
-    - crypto and forex - so this is enabled per market in ``config/markets/*.yaml``
-    rather than globally, and a market that enables it must have a source that can
-    actually serve it.
+    Off by default. Three of the five markets have no meaningful fundamentals at all
+    - crypto, forex and MCX commodities - so this is enabled per market in
+    ``config/markets/*.yaml`` rather than globally, and a market that enables it
+    must have a source that can actually serve it. A futures contract has no
+    earnings date, no book value and no market cap; the gate that matters for it
+    is the roll, which is a data problem, not a fundamental one.
 
     Every threshold is ``None`` = not applied. A filter that is not set must not
     silently become "anything passes" *and* must not become "everything fails"; it
@@ -340,7 +324,18 @@ class AppConfig:
         return cfg
 
     def periods_per_year(self) -> float:
-        return PERIODS_PER_YEAR.get(self.timeframe.execution, 365.0)
+        """Annualisation factor for this market and timeframe.
+
+        Delegates to :func:`tvlab.data.base.bars_per_year`, the one table that
+        knows a 5m NSE bar occurs 18,900 times a year, a 5m MCX bar 43,848 and a
+        5m crypto bar 105,120. This method used to hold its own 24/7 table, so
+        every non-crypto intraday run that reached `portfolio.allocate` was
+        annualised as if the exchange never closed - 5.6x too high for an
+        Indian equity and 2.4x too high for MCX.
+        """
+        from .data.base import bars_per_year
+
+        return bars_per_year(self.timeframe.execution, self.universe.market)
 
 
 def _to_plain(obj: Any) -> Any:

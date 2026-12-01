@@ -318,6 +318,7 @@ def _variants_payload(cfg: AppConfig, *, preset="orb", symbols=None, universe="a
     count: the whole point of the runner is that searching thirteen variants does
     not get to masquerade as a single test.
     """
+    from ..data.base import market_session
     from ..variants import orb_improvement_variants, run_variants
 
     c = cfg
@@ -327,8 +328,9 @@ def _variants_payload(cfg: AppConfig, *, preset="orb", symbols=None, universe="a
     if not syms:
         raise ValueError("no symbols to run variants on")
 
-    sess_tz = "Asia/Kolkata" if c.universe.market == "indian_equities" else None
-    specs = orb_improvement_variants(session_tz=sess_tz) if preset == "orb" else []
+    sess_tz, exit_tod = market_session(c.universe.market)
+    specs = (orb_improvement_variants(session_tz=sess_tz, exit_tod=exit_tod)
+             if preset == "orb" else [])
     if not specs:
         raise ValueError(f"unknown variant preset {preset!r}; available: orb")
 

@@ -255,6 +255,10 @@ class DhanChainAdapter:
         except urllib.error.URLError as exc:
             raise DhanAPIError(f"Dhan URL error: {exc.reason}") from exc
 
+    def post(self, path: str, body: Mapping[str, Any]) -> Any:
+        """Public transport for the other Dhan endpoints (history, quotes)."""
+        return self._post(path, body)
+
     def expiries_for_symbol(self, symbol: str) -> List[str]:
         spec = self.spec_for(symbol)
         if spec is None:
