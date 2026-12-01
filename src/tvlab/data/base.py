@@ -352,6 +352,35 @@ def market_session(market: Optional[str]) -> Tuple[Optional[str], Optional[str]]
     return MARKET_SESSIONS.get(normalise_market(market), (None, None))
 
 
+#: Market class -> the bell. The exit above is where a *session strategy* must be
+#: flat; this is where the session actually starts. Both are needed to say what a
+#: bar is allowed to be: an MCX export that carries a 23:30 bar, or a 02:00 bar
+#: from an overnight feed, is not part of the 09:00-23:30 session.
+MARKET_OPENS: Dict[str, str] = {
+    "india": "09:15",
+    "mcx": "09:00",
+}
+
+
+def _minutes(tod: Optional[str]) -> Optional[int]:
+    if not tod:
+        return None
+    hh, mm = str(tod).split(":")
+    return int(hh) * 60 + int(mm)
+
+
+def market_clock(market: Optional[str]) -> Tuple[Optional[str], Optional[int], Optional[int]]:
+    """``(tz, open_minute, exit_minute)`` since local midnight, or all ``None``.
+
+    ``open_minute`` is the first bar a session may contain and ``exit_minute`` the
+    last one a session strategy may still hold, so a bar stamped exactly at the
+    close (23:30 on MCX) is outside the window by construction.
+    """
+    tz, exit_tod = market_session(market)
+    open_tod = MARKET_OPENS.get(normalise_market(market))
+    return tz, _minutes(open_tod), _minutes(exit_tod)
+
+
 def bars_per_year(timeframe: str, market: str = "crypto") -> float:
     """Annualisation factor: how many bars of this timeframe occur in a year.
 

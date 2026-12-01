@@ -436,6 +436,7 @@ pip install -r requirements-optional.txt     # ccxt, yfinance, pynesys-pynecore
 | indian_equities intraday | `dhan` (parked) | `tvlab study --market indian_equities --style intraday --data-source dhan` - ~5 years of 5m instead of Yahoo's 60 sessions, but the payload parser has never seen a live response: the source refuses to construct without `TVLAB_DHAN_HISTORY_UNVERIFIED=1`. Needs `DHAN_CLIENT_ID` / `DHAN_ACCESS_TOKEN`. See `docs/SIGNAL_QUALITY_PLAN.md` item 3 |
 | forex | `yfinance` | `tvlab study --market forex --style swing --data-source yfinance` |
 | mcx_commodities | `csv` (no free endpoint) | `tvlab study --market mcx_commodities --style intraday --config config/presets/mcx_orb.yaml --data-source csv` - MCX futures run 09:00-23:30 IST and are not on Yahoo, NSE or ccxt, so the bars come from your broker as `<SYMBOL>.csv` in `data/live`. See `docs/MCX_COMMODITIES.md` |
+| mcx_commodities (no broker data yet) | checked-in fixture | add `--set data.csv_root=tests/fixtures/mcx` to the MCX row above - a seeded random walk on the real 09:00-23:30 grid, not market prices; it exercises the session, contracts and annualisation, and says nothing about edge |
 | any | your own files | `tvlab study --data-source csv` after `tvlab data --export data/live` |
 
 ### Signal quality: what is measured, and what only looks measured

@@ -1301,6 +1301,8 @@ def study(market, style, config, set_pairs, symbols, strategy_name, data_source,
     if out is None:
         out = Path(cfg.output.dir) / f"{cfg.strategy.name}_{cfg.universe.market}_{cfg.timeframe.execution}"
 
+    _print_market_clock(cfg)
+
     with console.status("running full study (backtest, walk-forward, Monte Carlo, null tests)..."):
         full = run_full_study(
             cfg, symbols=_symbols_arg(cfg, symbols), out_dir=Path(out),
@@ -2647,6 +2649,51 @@ def _print_fitted(
     console.print(t)
     if hidden:
         console.print(f"[dim]{console.width} columns: hid {', '.join(hidden)}; {hint}[/dim]")
+
+
+def _print_market_clock(cfg: AppConfig) -> None:
+    """State the clock and annualisation an MCX result rests on before printing it.
+
+    A session strategy's numbers are only meaningful against the session they were
+    measured in, and MCX is the market where the default assumption is wrong twice
+    over: the session is 14.5 hours rather than 6.25, and the close is 23:30 rather
+    than 15:30. Printing both, next to the contracts actually loaded, is what makes
+    a report checkable instead of merely plausible.
+    """
+    from .data.base import MARKET_HOURS_PER_YEAR, bars_per_year, market_clock, normalise_market
+    from .data.mcx import parse_contract
+
+    if normalise_market(cfg.universe.market) != "mcx":
+        return
+    tz, open_min, exit_min = market_clock(cfg.universe.market)
+    if tz is None or open_min is None or exit_min is None:
+        return
+    cls = normalise_market(cfg.universe.market)
+    bpy = bars_per_year(cfg.timeframe.execution, cfg.universe.market)
+    hours = MARKET_HOURS_PER_YEAR[cls] / 252.0
+    def _hm(minute: int) -> str:
+        return f"{minute // 60:02d}:{minute % 60:02d}"
+
+    # the session ends on the bar AFTER the last one a trade may hold
+    console.print(
+        f"[bold]Market[/bold] {cfg.universe.market} ({cfg.universe.exchange}, "
+        f"{cfg.universe.quote_currency}) - session {_hm(open_min)}-{_hm(exit_min + 5)} "
+        f"{tz}, flat by {_hm(exit_min)}"
+    )
+    console.print(
+        f"       annualisation {bpy:,.0f} {cfg.timeframe.execution} bars/yr "
+        f"({hours:g}h x 252 sessions)"
+    )
+    contracts = [c for c in (parse_contract(s) for s in cfg.universe.symbols) if c]
+    if contracts:
+        console.print("       contracts " + ", ".join(
+            f"{c.symbol} -> {c.label}" for c in contracts))
+    else:
+        console.print(
+            "[yellow]       no symbol parses as an MCX contract (e.g. GOLD27FEB); "
+            "the universe looks like underlyings or continuous series[/yellow]"
+        )
+    console.print()
 
 
 def main() -> None:

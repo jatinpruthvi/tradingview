@@ -1,7 +1,10 @@
 # MCX commodities
 
-Status: **structure added, nothing measured.** No MCX bar has been through this
-repo. The rule below is a hypothesis with a scoreable shape, not a recommendation.
+Status: **runs end to end on MCX-shaped bars; nothing about edge is measured.**
+An ORB study and the 15-trial variant suite both complete on MCX bars through the
+CLI, with the MCX session, MCX annualisation and contract symbols. Those bars are
+a checked-in fixture, not market data, so the P&L printed from them is noise and
+`docs/MCX_COMMODITIES.md` says so in the run output too.
 
 ## Why MCX is not "the NSE config with different symbols"
 
@@ -21,24 +24,71 @@ trade with eight hours of session left and still prints a Sharpe; annualising
 3,654 hours of bars with the 1,575-hour NSE factor understates volatility by
 √2.3 ≈ 1.5×, which overstates every risk-adjusted number by the same factor.
 
-So the market class carries its own clock and its own annualisation, in the same
-places the Indian market does:
+Where the market class carries its own answers:
 
 - `src/tvlab/data/base.py` — `MARKET_HOURS_PER_YEAR["mcx"] = 14.5 × 252`,
-  `MARKET_DAYS_PER_YEAR["mcx"] = 252`, and `market_session()` returning
-  `("Asia/Kolkata", "23:25")`.
-- `src/tvlab/data/store.py` — IST session dating for the intraday cache key, so
-  a 15:00 snapshot is not served as the next session's bars.
+  `MARKET_DAYS_PER_YEAR["mcx"] = 252`, `MARKET_SESSIONS`/`market_session()`
+  returning `("Asia/Kolkata", "23:25")`, and `MARKET_OPENS`/`market_clock()` for
+  the opening bell the guard below needs.
+- `src/tvlab/data/store.py` — IST session dating for the intraday cache key, and
+  `_apply_session_guard`: bars outside 09:00–23:25 are dropped **for MCX only**
+  (an export that carries 23:30–23:55 US-overlap bars, or a stray overnight row,
+  is not part of the session), and a final session that stops before 23:25 is
+  reported rather than silently having its trade exit at the end of the data.
+  The NSE frames are deliberately not touched: dropping a 15:30-labelled bar
+  there would move every existing Indian result.
+- `src/tvlab/data/mcx.py` — contract symbols: `parse_contract`, `underlying_of`
+  (mini contracts stay separate), `group_by_underlying`, and
+  `stitch_continuous`, which concatenates per-contract frames in expiry order and
+  **returns the carry at every seam** instead of hiding it.
 - `src/tvlab/variants.py` — the variant suite takes the market's close instead of
   defaulting every row to 15:25.
-- `config/markets/mcx_commodities.yaml` — bullion, energy and base metals, MCX
-  costs, and `data.source: csv` because no free MCX endpoint exists here.
+- `config/markets/mcx_commodities.yaml` — six real MCX contracts across bullion,
+  energy and base metals, MCX costs, `data.source: csv`.
 - `config/presets/mcx_orb.yaml` — the baseline rule with the right clock.
+- `src/tvlab/cli.py` — `study` prints the market clock, the annualisation and the
+  decoded contracts before the report.
 
-## The strategy under test
+## Contract naming
 
-`tvlab study --market mcx_commodities --style intraday \
-  --config config/presets/mcx_orb.yaml --data-source csv`
+The universe lists contracts (`GOLD27FEB`), not underlyings (`GOLD`), because a
+futures series is not a continuous series. `data/mcx.py` decodes both spellings a
+feed may use:
+
+```
+GOLD27FEB       underlying + 2-digit year + month code
+GOLD27FEBFUT    same, with the FUT suffix
+GOLD28FEB27     underlying + day + month code + year (MCX-native style)
+```
+
+Two GOLD months are one underlying. A prefix match would file `GOLDM` (mini) and
+`SILVERMIC` (micro) under `GOLD`/`SILVER`; `UNDERLYINGS` is longest-first so that
+cannot happen. Expiry day is not decoded, because it is not in the symbol.
+
+Monthly roll carry is ~0.6% on bullion — larger than the +13.4 bp/day gross edge
+the ORB measured on NSE, so a stitched series will trade the seam unless the seam
+is known. Keep one file per contract, or stitch with `stitch_continuous` and say
+which roll rule you used.
+
+## The run
+
+```
+tvlab study --market mcx_commodities --style intraday \
+  --config config/presets/mcx_orb.yaml --data-source csv \
+  --set data.csv_root=tests/fixtures/mcx
+```
+
+prints, before the report:
+
+```
+Market mcx_commodities (MCX, INR) - session 09:00-23:30 Asia/Kolkata, flat by 23:25
+       annualisation 43,848 5m bars/yr (14.5h x 252 sessions)
+       contracts GOLD27JAN -> GOLD Jan 2027, GOLD27FEB -> GOLD Feb 2027, ...
+```
+
+and on that fixture: 55 trades across 5 contracts, every exit at or before 23:25,
+none at the 15:25 NSE close, 974-test suite green. `tvlab variants --preset orb`
+runs all 15 trials on the same clock.
 
 1. Range = high/low of 09:00–09:15 (three 5m bars).
 2. First break of that range, one trade per session.
@@ -55,26 +105,48 @@ believed.
 What the preset deliberately does **not** set: entry cutoffs, minimum range,
 chase caps, stop mode, confirm-on-close. The NSE preset carries those because
 they were tested there. Importing them here would smuggle an untested assumption
-in as a default. They are variants:
+in as a default. They are variants, and on the fixture (a random walk) the
+variant table is a plumbing check, not a ranking.
+
+## Data: what is real here, and what is not
+
+| | |
+|:--|:--|
+| **Real** | the session clock, annualisation constants, cost stack, contract naming/roll logic, the CLI path |
+| **Fixture** | every price in `tests/fixtures/mcx` — seeded random walk, documented in its README |
+| **Not attempted** | live MCX bars. No free endpoint; network access was unavailable and no Dhan credentials exist here |
+
+The Dhan `MCX_COMM` route is still parked: its request body hard-codes the NSE
+09:15–15:30 window and its parser has never seen a live response.
+
+## Isolation: the NSE option path did not move
+
+`scripts/ab_option_isolation.py` exports the cached NSE 5m series to plain CSV
+once and runs the same study through two source trees — `8aa90cd` (before the MCX
+work) and `HEAD` — so the only variable is code.
 
 ```
-tvlab variants --market mcx_commodities --style intraday \
-  --config config/presets/mcx_orb.yaml --data-source csv
+.venv/Scripts/python.exe scripts/ab_option_isolation.py --out output/ab/post.json
+PYTHONPATH=output/pre_mcx/src .venv/Scripts/python.exe \
+    scripts/ab_option_isolation.py --out output/ab/pre.json
+diff output/ab/pre.json output/ab/post.json        # -> identical
 ```
 
-## Data
+Measured on 15 option configs × 6 real NSE names (2,800 bars each), the two JSON
+dumps are **byte-identical**: same returns, Sharpe, DSR, profit factor, drawdown,
+trade counts and fees.
 
-1. **Broker export → CSV** (the working route). `<SYMBOL>.csv`/`.parquet` in
-   `data/live`, one file per contract or an explicitly rolled continuous series.
-   `--data-source csv` reads it; `data.csv_root` points elsewhere if needed.
-2. **Dhan `MCX_COMM`** — the parked history source. It hard-codes the NSE
-   09:15–15:30 window and an NSE instrument master, so enabling MCX there is a
-   separate, unverified change. Do not switch it on blind.
+The same comparison for `--mode study` is identical for equal-weight allocation
+and for `--allocation inverse_vol`, with one expected exception and one finding:
 
-Rolls are the thing to get right. A monthly contract stitched without adjustment
-puts a gap in the series every expiry, and a breakout rule trades that gap as if
-it were a move. Either keep per-contract files and accept the gaps knowingly, or
-build the continuous series with an explicit roll rule and write down which one.
+- **Expected:** `cfg.periods_per_year()` for 5m NSE changed from 105,120 (the old
+  24/7 table) to 18,900 (09:15–15:30 × 252). That is the intended fix.
+- **Finding:** no reported number moved, because that factor is consumed only by
+  `portfolio.allocate`. Equal weight never reads it, and inverse-vol weights are
+  ratios of `1/vol` where `vol ∝ sqrt(bars_per_year)`, so the factor cancels.
+  The fix is therefore correct-by-construction for any future consumer and inert
+  in today's results — not masked, just unmultiplied. `tests/test_mcx_run.py`
+  pins the new value so it cannot silently drift back.
 
 ## Costs, and why the number matters more here
 
@@ -95,4 +167,5 @@ session trade is being closed. Run `cost_sensitivity` before believing anything.
       is a session effect or one symbol's story
 - [ ] roll handling stated explicitly in whatever is reported
 
-Until those exist the honest reading is the one in the README: **not validated.**
+Until those exist the honest reading is: **the plumbing is verified, the strategy
+is not.**

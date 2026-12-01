@@ -3,9 +3,11 @@
 #   tvlab study    --market mcx_commodities --style intraday --config config/presets/mcx_orb.yaml --data-source csv
 #   tvlab variants --market mcx_commodities --style intraday --config config/presets/mcx_orb.yaml --data-source csv
 #
-# NOT VALIDATED. Nothing here has been measured on MCX data. The point of the
-# preset is to make the hypothesis scoreable with the right clock and the right
-# costs, so the first honest run produces a number instead of a story.
+# NOT VALIDATED. Nothing here has been measured on MCX market data. The point of
+# the preset is to make the hypothesis scoreable with the right clock and the
+# right costs, so the first honest run produces a number instead of a story. A
+# run against tests/fixtures/mcx measures the plumbing only - those bars are a
+# random walk, not MCX prices.
 #
 # What makes this an MCX rule rather than an NSE one:
 #   * the session opens at 09:00 IST, not 09:15, so the 3-bar range is
@@ -28,12 +30,15 @@
 # opening range more or less tradeable is exactly what has not been measured.
 
 universe:
+  # Contracts, not underlyings: both GOLD months are here so the run exercises
+  # two expiries of one underlying (max_correlated_positions is what stops them
+  # becoming two independent bets).
   symbols:
-  - GOLD
-  - SILVER
-  - CRUDEOIL
-  - NATURALGAS
-  - COPPER
+  - GOLD27JAN
+  - GOLD27FEB
+  - SILVER27MAR
+  - CRUDEOIL27JAN
+  - NATURALGAS27JAN
   max_symbols: 5
 
 risk:

@@ -19,22 +19,34 @@
 #      data/live is the default `data.csv_root`, so the two line up.
 #   2. Dhan's MCX_COMM segment, once the parked Dhan history source is verified
 #      (docs/SIGNAL_QUALITY_PLAN.md item 3). It is parked because its payload
-#      parser has never seen a live response. Do not enable it blind.
+#      parser has never seen a live response, and its request body is still
+#      hard-coded to the NSE 09:15-15:30 window. Do not enable it blind.
 #
 # The default source is csv rather than synthetic on purpose. A synthetic
 # commodity series measures this repo's generator, and a study that quietly does
 # that is worse than one that says "no bars here".
 #
+# To exercise the whole path without broker data, point it at the checked-in
+# fixture - which is a random walk, NOT market data (tests/fixtures/mcx/README.md):
+#
+#   tvlab study --market mcx_commodities --style intraday \
+#     --config config/presets/mcx_orb.yaml --data-source csv \
+#     --set data.csv_root=tests/fixtures/mcx
+#
 # ---------------------------------------------------------------------------
 # CONTRACTS: a futures series is not a continuous series
 # ---------------------------------------------------------------------------
-# MCX contracts expire monthly, so a stitched multi-year file contains roll gaps
-# that a breakout rule will trade as if they were real moves. Keep one file per
-# contract, or build the continuous series yourself with explicit rolls, and
-# know which of the two you are measuring.
+# The symbols below are CONTRACTS, not underlyings, because that is what trades:
+# <UNDERLYING><YY><MON>, e.g. GOLD27FEB. `data/mcx.py` decodes them into
+# (underlying, year, month), groups two GOLD contracts as one underlying, and can
+# stitch a series while reporting the carry at each seam. Checked-in fixture
+# contracts are 30 sessions of 5m bars.
 #
-# The names below are underlyings, not contracts - they are the filename stems
-# this config expects. Rename them to your export's stems if they differ.
+# A stitched multi-year file has roll gaps that a breakout rule will trade as if
+# they were real moves: MCX's ~0.6% monthly carry is larger than the +13.4 bp/day
+# gross edge the ORB measured on NSE. Keep one file per contract, or stitch with
+# `data.mcx.stitch_continuous` and say which roll rule you used. The contract
+# names here match that fixture, so this config runs out of the box against it.
 #
 # Agri commodities (mentha oil, cotton, cardamom) close at 17:00 IST instead of
 # 23:30, so they do not belong in a universe traded with one session close. They
@@ -45,22 +57,20 @@ universe:
   exchange: MCX
   quote_currency: INR
   symbols:
-  - GOLD          # bullion, 1 kg
-  - SILVER        # bullion, 30 kg
-  - CRUDEOIL      # energy, 100 bbl
-  - NATURALGAS    # energy, 1250 mmBtu
-  - COPPER        # base metal, 2500 kg
-  - ZINC
-  - ALUMINIUM
-  - LEAD
-  - NICKEL
+  - GOLD27JAN     # bullion, 1 kg - front month in the fixture
+  - GOLD27FEB     # bullion, 1 kg - next month, overlaps for the roll test
+  - SILVER27MAR   # bullion, 30 kg
+  - CRUDEOIL27JAN # energy, 100 bbl
+  - NATURALGAS27JAN  # energy, 1250 mmBtu
+  - COPPER27FEB   # base metal, 2500 kg
   min_quote_volume: 0
-  max_symbols: 9
+  max_symbols: 6
 risk:
-  # Precious metals, base metals and energy are three cycles, not nine bets.
-  # 0.55 pairs GOLD with SILVER and the LME complex with itself, without
-  # declaring crude and gold the same trade. Lower than crypto's 0.6 because a
-  # gold/silver pair is more diversifying than two large-cap alts.
+  # Precious metals, base metals and energy are three cycles, not six bets.
+  # 0.55 pairs GOLD with SILVER, and GOLD27JAN with GOLD27FEB (which are the same
+  # position at different expiries), without declaring crude and gold the same
+  # trade. Lower than crypto's 0.6 because a gold/silver pair is more
+  # diversifying than two large-cap alts.
   correlation_threshold: 0.55
   # Futures need no stock borrow and no F&O approval to short, so the constraint
   # that makes NSE cash long-only does not exist here.

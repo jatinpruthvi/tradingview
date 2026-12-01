@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 from ..config import AppConfig, REPO_ROOT
@@ -220,6 +221,7 @@ class DataStore:
         # A bar fetched mid-session carries the wall-clock second it was read
         # (09:25:47 for a 5m bar). Keeping it poisons the exit fill and cur_r.
         df = _strip_partial_trailing_bars(df, timeframe)
+        df = _apply_session_guard(df, timeframe, self.cfg.universe.market)
         df = slice_range(df, start, end, limit)
         if len(df) < 60:
             raise DataError(
@@ -518,6 +520,69 @@ def _strip_partial_trailing_bars(df: pd.DataFrame, timeframe: Optional[str]) -> 
         "stripped %d trailing partial bar(s) from %s %s (off-grid timestamp %s)",
         len(df) - n, df.attrs.get("symbol", "?"), timeframe, df.index[-1],
     )
+    return out
+
+
+#: Markets whose intraday export is checked against the session window, and
+#: dropped when it falls outside it. MCX only, deliberately: an MCX file often
+#: carries the 23:30-23:55 US-overlap bars (and vendor exports sometimes carry an
+#: overnight 02:00 row), which belong to no 09:00-23:30 session and would be read
+#: as a fresh session's opening range. The NSE frames already stop at the 15:25
+#: bar and are not touched - dropping a 15:30-labelled bar there would move every
+#: existing Indian result, which is exactly what this change must not do.
+_SESSION_GUARDED = {"mcx"}
+
+
+def _apply_session_guard(
+    df: pd.DataFrame, timeframe: Optional[str], market: str
+) -> pd.DataFrame:
+    """Keep only bars inside the market's session, and flag a truncated session.
+
+    Two different mistakes, both silent:
+
+    * a bar stamped outside 09:00-23:30 IST is not part of the MCX session, yet
+      the opening-range rule would happily take it for one;
+    * an export that ends at 15:00 is a *complete* set of bars for an incomplete
+      session. Nothing can be dropped - the trade really has no 23:25 exit in the
+      data - so it is reported instead of being papered over.
+    """
+    from .base import market_clock
+
+    if df is None or len(df) == 0 or not _is_intraday(timeframe):
+        return df
+    cls = normalise_market(market)
+    if cls not in _SESSION_GUARDED:
+        return df
+    tz, open_min, exit_min = market_clock(market)
+    if tz is None or open_min is None or exit_min is None:
+        return df
+
+    local = (df.index.tz_convert(tz) if df.index.tz is not None
+             else df.index.tz_localize("UTC").tz_convert(tz))
+    tod = (local.hour * 60 + local.minute).to_numpy()
+    keep = (tod >= open_min) & (tod <= exit_min)
+
+    out = df
+    if not keep.all():
+        out = df[keep].copy()
+        out.attrs.update(df.attrs)
+        log.info(
+            "%s %s: dropped %d bar(s) outside the %02d:%02d-%02d:%02d %s session",
+            df.attrs.get("symbol", "?"), timeframe, int((~keep).sum()),
+            open_min // 60, open_min % 60, exit_min // 60, exit_min % 60, tz,
+        )
+
+    kept = np.flatnonzero(keep)
+    if len(kept):
+        last_tod = int(tod[kept[-1]])
+        if last_tod < exit_min:
+            log.warning(
+                "%s %s: last bar is %02d:%02d %s, before the %02d:%02d session "
+                "close - the final session is truncated, so its trade exits at the "
+                "end of the data rather than at the close. Export a full session.",
+                df.attrs.get("symbol", "?"), timeframe, last_tod // 60, last_tod % 60,
+                tz, exit_min // 60, exit_min % 60,
+            )
     return out
 
 
