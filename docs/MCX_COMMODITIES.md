@@ -157,6 +157,104 @@ Per side, basis points of notional: brokerage ≈0.3, CTT (sell) ≈0.5, exchang
 case: MCX spreads widen after ~19:00 IST and in the 23:00 hour, right where a
 session trade is being closed. Run `cost_sensitivity` before believing anything.
 
+## Portfolio construction: the caps were deleting the universe
+
+The first costed run reported an ROI for a book that was not the configured one:
+
+```
+allocation: {'scheme': 'equal', 'n_symbols': 3, 'total_weight_pct': 75.0,
+             'caps_applied': ['max_open_positions=3: dropped CRUDEOIL27JAN, NATURALGAS27JAN',
+                              'max_position_pct=25%: clipped SILVER27MAR, GOLD27FEB, GOLD27JAN']}
+```
+
+Three knobs, three separate mistakes:
+
+1. **`max_open_positions: 3` on a five-contract universe.** Equal weights were
+   20%; keeping three dropped the two lowest-ranked contracts by weight and
+   renormalised the survivors up. "CRUDEOIL and NATURALGAS lost money" was never
+   measured — they never traded, while the report implied they had been considered.
+   The cap is now 5: a cap that cannot hold the configured universe is not a risk
+   limit, it is a smaller universe with a bigger per-name weight.
+2. **`max_correlated_positions: 2` on a bullion complex three contracts wide.**
+   On this fixture the contracts do not cluster above 0.55 — the two GOLD months
+   overlap for only two sessions — so this cap did not fire here. On real bars it
+   would: GOLD27JAN, GOLD27FEB and SILVER27MAR are one cluster, and capping it at
+   two refuses the second gold month (the same bet at a different expiry, which
+   `data/mcx.py` already files under one underlying) and renormalises the survivor
+   into a *larger* single position. The cap is now 3 on MCX.
+3. **`max_position_pct: 0.25` applied after the weight.** The engine sizes from
+   full equity and then multiplies by the allocation weight, so 25% of a 20% slot
+   is 5% of equity per contract. Each position risked 0.02% instead of the 0.5%
+   mandate, and 22% of that sliver went to costs. A futures book at
+   `max_leverage: 1.0` with weights summing to 1.0 cannot exceed 100% of equity,
+   so on MCX the weight is the per-name limit: `max_position_pct: 1.0`.
+
+All three live in `config/presets/mcx_orb.yaml` and
+`config/markets/mcx_commodities.yaml`. **No shared allocation code changed**, so
+the NSE option path keeps its own caps and sizing (verified below).
+
+## The ROI on the fixture
+
+30 sessions of 5m bars, ₹1,00,000, `fee_bps 3.0` + `slippage_bps 2.0` (10 bp
+round trip). Exposure is time-weighted open notional as a fraction of equity.
+
+| | before | after |
+|:--|--:|--:|
+| contracts traded | 3 of 5 | **5 of 5** |
+| allocation weight | 75% | **100%** |
+| caps applied | 2 | **0** |
+| total return | −0.51% | −3.08% |
+| net P&L | −₹661 | −₹4,454 |
+| max drawdown | 0.52% | 3.16% |
+| Sharpe | −5.57 | −9.14 |
+| profit factor | 0.49 | 0.42 |
+| trades | 55 | 112 |
+| win rate | 29.1% | 26.8% |
+| mean exposure | 1.28% | 4.77% |
+| peak exposure | 18.7% | 86.9% |
+| friction, 30 sessions | 0.34% | 1.69% |
+| friction as share of the risk budget | 22.5% | **17.5%** |
+| deflated Sharpe | 0.027 | 0.001 |
+| shuffled-return null p | 0.93 | 0.95 |
+
+Per contract, P&L weighted by its allocation (the rows add to net P&L):
+
+| contract | trades | net P&L | % of ₹1L | mean stop | friction |
+|:--|--:|--:|--:|--:|--:|
+| GOLD27JAN | 6 | −₹400 | −0.40% | 0.43% | 0.23R |
+| GOLD27FEB | 21 | −₹1,111 | −1.11% | 0.39% | 0.26R |
+| SILVER27MAR | 28 | −₹373 | −0.37% | 0.51% | 0.20R |
+| CRUDEOIL27JAN | 28 | −₹1,276 | −1.28% | 0.68% | 0.15R |
+| NATURALGAS27JAN | 29 | −₹1,293 | −1.29% | 0.85% | 0.12R |
+| **total** | **112** | **−₹4,454** | | | |
+
+Cost ladder on the corrected book: 0× (free) −1.74%, 1× −3.08%, 4× −5.32%.
+The book is negative at zero cost, which is the correct result for a random walk:
+the rule has no gross edge to lose, so costs only deepen the loss. The strategy
+fails three of five validity checks (DSR, profit factor, shuffled-return null) and
+the verdict is **NOT VALIDATED**.
+
+Two reporting notes, both pre-existing and shared with the options path (left
+alone deliberately, since changing them would move option results):
+
+- `total_return_pct` and `net_pnl` rest on slightly different bases — the
+  portfolio curve starts at ₹98,584, not the ₹1,00,000 mandate — so −3.08% and
+  −₹4,454 imply different denominators. Quoting both, as the report does, is
+  safer than quoting either alone.
+- `portfolio_metrics.total_fees` is the sum of the per-symbol fee columns
+  *before* the allocation weight is applied, so the equity curve only carries
+  `weight × fees`. The friction figures above are computed from notional and stop
+  distance instead, which are scale-free.
+
+### The friction hurdle, restated for the corrected sizing
+
+At 10 bp round trip against a mean stop distance of 0.57%, each trade pays
+**0.175R before it can earn anything** — 17.5% of the risk budget, down from
+22.5% because the wider energy stops dilute the bullion trades. Turnover is
+16.9× capital per 30 sessions, so friction is **1.69% of equity per 30 sessions,
+≈14%/yr** at this trade rate. Annualising a red number this way is not a forecast;
+it is the size of the bill a real MCX book would have to out-earn first.
+
 ## What would make this real
 
 - [ ] 60+ sessions of 5m bars for at least one liquid contract (GOLD or CRUDEOIL)

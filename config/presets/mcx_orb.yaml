@@ -43,8 +43,26 @@ universe:
 
 risk:
   allow_short: true
-  max_open_positions: 3
-  max_correlated_positions: 2
+  # The position cap has to be able to hold the whole configured universe.
+  # At 5 symbols the equal weights are 20% each, so 3 was not a risk limit
+  # being applied - it was the universe being deleted: two contracts were
+  # dropped by weight-ranking, the survivors were renormalised up, and 25%
+  # of the account sat in cash for the whole sample.
+  max_open_positions: 5
+  # The bullion complex is the cluster this preset means to hold: both GOLD
+  # months plus SILVER. A cap of 2 refuses the second gold month and
+  # renormalises the survivor, which is a *larger* single position, not a
+  # safer book. 3 admits the intended bullion book and still refuses a
+  # fourth correlated contract. Leverage stays at 1.0, so the cap is not
+  # what binds exposure here - capital is.
+  max_correlated_positions: 3
+  # The weight IS the per-name limit on this book, so the position cap gets out
+  # of its way. The engine sizes from full equity and then multiplies by the
+  # allocation weight, so a 25% cap on a 20% weight is not 25% - it is 5% of
+  # equity per contract, which risks 0.02% a trade instead of the 0.5% mandate.
+  # Leverage stays at 1.0 and the weights sum to 1.0, so the book cannot exceed
+  # 100% of equity no matter what this is set to.
+  max_position_pct: 1.0
   daily_loss_limit_pct: 0.015
 
 costs:

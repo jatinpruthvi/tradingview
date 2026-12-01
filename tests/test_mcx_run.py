@@ -185,6 +185,27 @@ def test_the_mcx_study_runs_end_to_end_on_contract_bars():
         assert (session_exits == LAST_BAR_TOD).all()
 
 
+def test_every_contract_in_the_preset_can_trade():
+    """A five-contract universe must trade five contracts.
+
+    ``max_open_positions: 3`` dropped CRUDEOIL and NATURALGAS by weight-ranking
+    and renormalised the three survivors up, so the "commodity" book was bullion
+    only and a quarter of the account never left cash - while the report still
+    printed an ROI as if the configured universe had been traded. The cap is now
+    the size of the universe; this pins that, so a future cap cannot silently
+    shrink the book again.
+    """
+    st = run_study(_cfg(), with_benchmark=False)
+    alloc = st.allocation or {}
+    assert not alloc.get("caps_applied"), alloc.get("caps_applied")
+    assert alloc.get("total_weight_pct") == pytest.approx(100.0)
+    assert not st.unallocated, st.unallocated
+
+    traded = {s.symbol: len(s.trades) for s in st.symbols}
+    assert len(traded) == 5, traded
+    assert all(n > 0 for n in traded.values()), traded
+
+
 def test_the_option_path_is_untouched_by_the_mcx_market():
     from tvlab.backtest.options_sim import default_option_sweep
 

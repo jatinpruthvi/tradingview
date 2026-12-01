@@ -76,7 +76,11 @@ risk:
   # that makes NSE cash long-only does not exist here.
   allow_short: true
   max_leverage: 1.0
-  max_open_positions: 4
+  # Five contracts must be able to hold their 20% weights concurrently.
+  max_open_positions: 5
+  # One per underlying would be 2 here (a fourth correlated contract is
+  # refused), but the bullion complex is three contracts wide.
+  max_correlated_positions: 3
 costs:
   # Per side, as basis points of notional. Roughly: brokerage ~0.3 + CTT 0.5
   # (sell side, 0.01% on non-agri futures) + exchange txn ~0.13 + GST and stamp
