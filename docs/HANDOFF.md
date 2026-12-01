@@ -126,6 +126,14 @@ silently drops 528 bars (38 %).
 
 ## 5. ORB across asset classes — measured so far
 
+> **Correction (2026-12-01).** The NSE table below is **not ORB**. The scratch
+> script loaded `load_config(style="intraday")` without selecting a strategy, so
+> it ran the style default, `smc_trend`; its HINDALCO row (5 trades, net 123.5)
+> reproduces exactly under `smc_trend`. The consolidated cross-asset ORB screen
+> (plain rule, complete sessions only, risk-sized single-name accounts) is in
+> `docs/ORB_SCREEN.md` and `docs/orb_screen.csv`. The numbers below still describe
+> `smc_trend` on this cache, which is a different hypothesis.
+
 ### NSE, real 5m bars (measurement-backed)
 
 16 symbols, ~2,800 bars each (~41 sessions, 2026-10-05 → 2026-12-01), 87 trades:
@@ -155,8 +163,11 @@ the only non-noise gross edge found in the project, and it does not survive cost
 
 ### Crypto — no real intraday series
 
-Only BTC/USDT **4h** (74 cached files) and daily, plus ETH/SOL 4h *synthetic*.
-No 5m anywhere. A day-anchored ORB on 4h bars (00:00 UTC boundary, opening range =
+Only BTC/USDT **4h** (74 cached files, but all 74 are byte-identical copies of a
+single 200-bar series priced near 100 — a test fixture, not market data) and
+daily, plus ETH/SOL 4h *synthetic*. The only real-looking cached crypto series is
+BTC daily (120 days, ~$47.5-52.4k). No 5m anywhere. The screen pulls real 4h bars
+from Binance instead. A day-anchored ORB on 4h bars (00:00 UTC boundary, opening range =
 first bar, `exit_tod` 23:55, `session_tz` UTC, `range_bars` 1) is a **coarse
 proxy**: crypto has no opening auction, so the "open" is a bookkeeping boundary,
 not an event. Label it as a proxy anywhere it is shown.
@@ -175,6 +186,13 @@ Structural conclusion: ORB belongs on session-bounded exchanges with a real open
 auction (NSE, US equities, MCX). FX and crypto are the worst fit, not the best.
 
 ## 6. Next task (was in flight, interrupted)
+
+**Done (2026-12-01):** `scripts/orb_screen.py`, `docs/ORB_SCREEN.md`,
+`docs/orb_screen.csv`. Two changes to the task below, both forced by the data:
+network is reachable here (the US 5m pull works, and crypto 4h comes from
+Binance), and `exit_tod 23:55` never matches a 4h bar, so the crypto proxy exits
+at 20:00 UTC — the open of the day's last bar — instead of carrying positions
+until the stop.
 
 One consolidated per-instrument ORB screen covering every asset class with usable
 data, as a single artifact (CSV + short markdown), ranking each symbol by
