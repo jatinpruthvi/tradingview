@@ -234,6 +234,58 @@ the rule has no gross edge to lose, so costs only deepen the loss. The strategy
 fails three of five validity checks (DSR, profit factor, shuffled-return null) and
 the verdict is **NOT VALIDATED**.
 
+### The variant sweep, on the corrected book
+
+`tvlab variants --preset orb` on the same 30 sessions: 15 trials, every DSR
+penalised for all 15. Baseline is the preset itself. Rows are sorted by `avg_r`,
+the per-trade figure, for the reason in point 1.
+
+| variant | trades | kept | avg R | delta return | DSR |
+|:--|--:|--:|--:|--:|--:|
+| combined_enhanced | 18 | 0.16 | +0.129 | +3.450 | 0.585 |
+| htf_bias_aligned | 63 | 0.56 | −0.186 | +1.899 | 0.020 |
+| min_range_0.5pct | 61 | 0.55 | −0.270 | +1.959 | 0.020 |
+| breadth_aligned | 91 | 0.81 | −0.275 | +1.114 | 0.002 |
+| limit_entry_no_chase | 81 | 0.72 | −0.279 | +1.541 | 0.013 |
+| rs_top_40pct | 96 | 0.86 | −0.289 | +0.814 | 0.001 |
+| midpoint_on_wide | 112 | 1.00 | −0.298 | +0.224 | 0.000 |
+| target_2.5r | 112 | 1.00 | −0.299 | +0.138 | 0.000 |
+| **baseline** | 112 | 1.00 | −0.323 | 0.000 | 0.000 |
+| morning_cutoff_1130 | 112 | 1.00 | −0.323 | 0.000 | 0.000 |
+| max_range_1.5atr | 112 | 1.00 | −0.323 | 0.000 | 0.000 |
+| mis_costs_shorts_sizing | 112 | 1.00 | −0.340 | +0.471 | 0.000 |
+| midpoint_stop | 98 | 0.88 | −0.350 | +0.424 | 0.000 |
+| max_gap_1.5atr | 110 | 0.98 | −0.358 | −0.163 | 0.000 |
+| confirm_close | 111 | 0.99 | −0.393 | −0.705 | 0.000 |
+
+Three things make this unusable as a filter ranking, and each is measured rather
+than asserted:
+
+1. **It is mostly a ranking of how many trades were deleted.** Spearman(kept,
+   delta return) = −0.77, Pearson = −0.96. The book loses per trade, so every
+   filter that removes trades improves the total: `min_range_0.5pct` gains
+   +1.96 pp by cutting 55% of the trades, `htf_bias_aligned` +1.90 pp by cutting
+   44%. Neither is an edge. **Rank on `avg_r`**, which is per trade and cannot be
+   improved by trading less.
+2. **Two of the fifteen tested nothing.** `morning_cutoff_1130` and
+   `max_range_1.5atr` reproduce the baseline exactly. All 112 entries fall between
+   09:20 and 10:20 IST, so an 11:30 cutoff cannot bind, and no opening range
+   crossed 1.5x the prior session's. They still count against the 15-trial DSR
+   penalty.
+3. **The one positive row is not an MCX result.** `combined_enhanced` (+0.37% on
+   18 trades) overrides `costs.fee_bps` to 2.0 and `slippage_bps` to 2.5 - the
+   NSE MIS stack, not MCX's 3.0/2.0 - and sets `max_leverage: 2.0` with
+   `max_position_pct: 0.40`. The control shows the contamination:
+   `mis_costs_shorts_sizing` changes nothing but costs, leverage and the position
+   cap, keeps all 112 trades, and gains +0.47 pp. On 18 trades over 30 random-walk
+   sessions, +0.129R is noise, and its DSR of 0.585 is far below any usable bar.
+
+So the answer to "which filter should the MCX rule use?" is **none is selected**,
+because this data cannot select one: ranked on `avg_r` the least-bad rows are
+still negative, and the only positive one swaps the cost model. That is the
+plumbing check the fixture supports, not a ranking - and the checklist item below
+stays open until the sweep runs on real MCX bars.
+
 Two reporting notes, both pre-existing and shared with the options path (left
 alone deliberately, since changing them would move option results):
 
