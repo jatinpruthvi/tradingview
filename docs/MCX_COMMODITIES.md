@@ -307,6 +307,78 @@ At 10 bp round trip against a mean stop distance of 0.57%, each trade pays
 ≈14%/yr** at this trade rate. Annualising a red number this way is not a forecast;
 it is the size of the bill a real MCX book would have to out-earn first.
 
+## A power test: the pipeline can find a planted edge
+
+A zero on a random walk only says something about the rule if the pipeline would
+report a non-zero in a world that has one. `tests/test_mcx_power.py` builds that
+world rather than hoping for it: MCX-shaped bars (09:00-23:25 IST, 5m, 174 bars a
+session), the opening range sets the session's direction, and the remaining 171
+bars drift that way by a fixed number of basis points on top of ordinary noise.
+
+Three seeds, the same noise at every drift level, 20 sessions each:
+
+| planted drift | trades | avg R per seed | profit factor | return |
+|:--|--:|:--|:--|:--|
+| 0.0 bp/bar (control) | 10-14 | −0.55 / −0.22 / −0.05 | 0.19 / 0.54 / 0.77 | −3.1% / −1.3% / −0.4% |
+| 1.0 bp/bar | 12-14 | +0.21 / +0.00 / +0.28 | 1.03 / 0.77 / 1.03 | +0.1% / −0.6% / +0.1% |
+| 2.0 bp/bar | 12-15 | +0.63 / +0.46 / +0.74 | 1.97 / 1.89 / 2.69 | +1.7% / +1.5% / +2.0% |
+
+Four claims, each an assertion:
+
+1. **The control loses to costs** - without it, a positive planted arm could be a
+   property of the generator rather than of the drift.
+2. **Per-seed monotonicity** - the same seed earning more at 1 bp and more again
+   at 2 bp. Matching the noise across levels is what makes this causal instead of
+   lucky.
+3. **The size is right, not just the sign.** A trade held `B` bars through a drift
+   `d` per bar captures `d*B` of price, i.e. `d*B/stop` of risk. Measured recovery
+   is 56% of that (range 35-68%) - below 100% by construction, since the stop
+   removes some trades before the drift accumulates and the 1.5R target caps the
+   winners. The band has an upper edge at 130% because recovering *more* than was
+   planted would be a lookahead leak.
+4. **The generator actually plants what it claims** - a guard against the guard,
+   since three identical worlds would still pass the monotonicity check.
+
+So the ~0 gross result on the fixture is a property of the fixture, not a ceiling
+on what the pipeline can report. Running the suite is enough to re-check it.
+
+## Pulling real bars
+
+`--data-source csv` reads a directory of per-contract files, or one long file
+with a `symbol` column. Verified by round-tripping a file through `CsvSource` and
+`validate_ohlcv`, not from memory:
+
+- one file per contract, named exactly as `universe.symbols` lists it:
+  `GOLD27JAN.csv`, or `GOLD27JAN_5m.csv` when a folder holds several timeframes
+- header `timestamp,open,high,low,close,volume`. Aliases are accepted
+  (`date`/`datetime`/`time`, `o`/`h`/`l`/`c`, `vol`); `volume` may be omitted and
+  is filled with NaN. Separator may be `,` `;` tab or `|`.
+- **timestamps must carry an offset**: `2026-11-02T09:00:00+05:30`, or UTC
+  `2026-11-02T03:30:00Z`. A naive local clock (`2026-11-02 09:00:00`) is parsed
+  as UTC. Measured: a full 1,392-bar export then lands on a 14:30-23:25 IST
+  window and the session guard silently drops 528 of its bars (38%). No error is
+  raised, because 14:30 *is* inside the MCX session - the run just trades the
+  wrong five and a half hours of the day.
+- 5m bars stamped at the bar **open** on the IST grid 09:00, 09:05 ... 23:25 (174
+  a session). A file stamped at bar close shifts every bar by five minutes and
+  loses the closing bar.
+- sorted ascending, no duplicate timestamps, plain numbers - no thousands
+  separators, no currency symbols
+- parquet also works, and is what `tvlab data --export DIR` writes:
+  `<SYMBOL>_5m.parquet` with a UTC `DatetimeIndex` named `timestamp`
+
+Then point the run at the folder:
+
+```
+.venv/Scripts/python.exe -c "from tvlab.cli import cli; cli()" study \
+  --market mcx_commodities --style intraday --config config/presets/mcx_orb.yaml \
+  --data-source csv --set data.csv_root=data/live
+```
+
+The preset's five contract names must match the files. Edit `universe.symbols` to
+the months actually held - a bare `GOLD` file cannot be ordered by expiry, which
+is why the universe lists contracts rather than underlyings.
+
 ## What would make this real
 
 - [ ] 60+ sessions of 5m bars for at least one liquid contract (GOLD or CRUDEOIL)
