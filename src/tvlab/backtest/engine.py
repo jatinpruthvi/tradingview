@@ -11,6 +11,13 @@ Execution model
   other exit rule can express "this is the last bar of the session". A bar
   flagged for exit never opens a position - entering there would mean the
   position could only be closed on the next bar, i.e. after the overnight gap.
+* An optional ``exit_open`` column closes the position at that bar's **open**,
+  before anything else happens on it. That is a market-on-open order: the
+  decision was made on the previous close, and the fill is the opening price.
+  It is what an overnight hold needs - ``exit`` fills at the close, which for a
+  buy-today-sell-tomorrow trade throws away the first five minutes of the gap
+  the trade exists to capture. Like ``exit``, a bar flagged ``exit_open`` never
+  opens a position.
 * Stops and targets are checked against the bar's ``high``/``low``. When one bar
   touches both, ``intrabar_fill="pessimistic"`` (the default) assumes the **stop
   was hit first**. We cannot know the intra-bar path from OHLC, so we take the
@@ -157,6 +164,10 @@ class Backtester:
         #: express "this is the last bar of the session".
         exit_sig = (np.ascontiguousarray(signals["exit"].to_numpy(dtype="float64"))
                     if "exit" in signals else np.zeros(n))
+        #: optional per-bar "fill at this bar's open" flag - a market-on-open
+        #: order decided on the previous close, for trades that hold overnight.
+        exit_open_sig = (np.ascontiguousarray(signals["exit_open"].to_numpy(dtype="float64"))
+                         if "exit_open" in signals else np.zeros(n))
         entry_px_in = (np.ascontiguousarray(signals["entry_price"].to_numpy(dtype="float64"))
                        if "entry_price" in signals else None)
         use_limit = bool(getattr(cfg.backtest, "use_limit_entries", False))
@@ -224,6 +235,7 @@ class Backtester:
                 exit_px, reason = self._check_exit(
                     i, h[i], l[i], c[i], o[i], side, stop_px, tgt_px,
                     entry_i, max_bars, sig[i], pessimistic, bool(exit_sig[i]),
+                    bool(exit_open_sig[i]),
                 )
                 # NOTE: the stop used above is the one in force when the bar
                 # opened. Any ratchet below takes effect on the NEXT bar, so a
@@ -268,11 +280,13 @@ class Backtester:
             # ---------------- 3. open a new position --------------------------
             # not on a session-exit bar: the position could not be closed until
             # the next bar, which is the other side of the overnight gap
-            if units == 0 and i > 0 and not exit_sig[i]:
+            if units == 0 and i > 0 and not exit_sig[i] and not exit_open_sig[i]:
                 # A signal emitted on a session-exit bar dies with the session:
                 # the next bar is the other side of the overnight gap, and the
-                # rule that produced it was an intraday one.
-                want = (0.0 if exit_sig[i - 1] else sig[i - 1]) if next_open else sig[i]
+                # rule that produced it was an intraday one. The same applies to
+                # a bar whose order is "flat at the next open".
+                want = (0.0 if (exit_sig[i - 1] or exit_open_sig[i - 1])
+                        else sig[i - 1]) if next_open else sig[i]
                 if want != 0:
                     can, why = governor.can_open()
                     if not can:
@@ -410,7 +424,10 @@ class Backtester:
             out["tag"] = ""
         if "exit" not in out.columns:
             out["exit"] = 0.0
+        if "exit_open" not in out.columns:
+            out["exit_open"] = 0.0
         out["exit"] = out["exit"].fillna(0.0)
+        out["exit_open"] = out["exit_open"].fillna(0.0)
         out["signal"] = out["signal"].fillna(0.0).clip(-1, 1)
         bad = out["signal"].abs() > 0
         if bad.any() and not np.isclose(out.loc[bad, "signal"].abs(), 1.0).all():
@@ -479,7 +496,7 @@ class Backtester:
     def _check_exit(self, i: int, hi: float, lo: float, close: float, open_: float,
                     side: int, stop: float, target: float, entry_i: int,
                     max_bars: Optional[int], sig_now: float, pessimistic: bool,
-                    exit_now: bool = False
+                    exit_now: bool = False, exit_open_now: bool = False
                     ) -> Tuple[Optional[float], str]:
         """Decide whether this bar closes the position, and at what price.
 
@@ -501,6 +518,12 @@ class Backtester:
             # open, ahead of anything that happens intrabar, so a gap through the
             # stop beats even an optimistic target fill on the same bar.
             return float(open_), "stop_loss"
+
+        if exit_open_now and i > entry_i:
+            # A market-on-open order: decided on the previous close, filled at
+            # this bar's first print. It beats the intrabar stop/target because
+            # the position is gone before either could trade.
+            return float(open_), "next_open"
 
         if hit_stop and hit_target:
             # OHLC cannot tell us the intra-bar path; take the adverse branch

@@ -1,4 +1,4 @@
-"""The strategies. Four of them, on purpose.
+"""The strategies. Six of them, on purpose.
 
 ``smc_trend`` is the intended edge: a liquidity sweep into a confirmed swing, in
 the direction of the higher-timeframe trend, with the stop beyond the sweep and
@@ -12,6 +12,11 @@ on live NSE intraday data with a gross edge that is not noise (t = 3.2). It is
 registered so the walk-forward harness can judge it, not because it is known to
 make money - at the config's 16 bp round trip it does not. See
 ``docs/PROFITABILITY_BACKLOG.md``.
+
+``buy_today_sell_tomorrow`` is the cash-market BTST: long at the closing print,
+flat at the next open. It exists to price the overnight gap against the 31 bp
+delivery cost stack, and it is the cleanest demonstration in this repo that a
+signal can be real and still be worth less than its bill. See ``docs/BTST.md``.
 """
 
 from __future__ import annotations
@@ -723,4 +728,165 @@ class BuyAndHold(Strategy):
         out["stop"] = np.full(len(df), -np.inf)
         out["target"] = np.full(len(df), np.inf)
         out["tag"] = "buy_and_hold"
+        return out
+
+
+@register("buy_today_sell_tomorrow")
+class BuyTodaySellTomorrow(Strategy):
+    """BTST: buy at today's close, sell at tomorrow's open.
+
+    The rule
+    --------
+    1. On the last bar before the closing print (``signal_tod``), measure the
+       session so far: the move from the previous official close and where the
+       last price sits inside the day's range.
+    2. Buy at the closing print - the engine fills the next bar's open, which on
+       NSE's 5m feed is the flat close marker at 15:25. Hold overnight.
+    3. Sell at the next session's first print (``exit_tod``, 09:15) via the
+       ``exit_open`` order the engine fills at that bar's open.
+
+    Long only: the cash segment cannot short overnight, and a delivery sale has
+    no borrow. No stop: the risk is the overnight gap, and a stop cannot be a
+    resting exchange order across an auction. Size on notional, not on risk -
+    ``max_position_pct`` is the only limit, so the preset's per-name weight is
+    the whole position.
+
+    What has been measured
+    ----------------------
+    On 16 liquid NSE names x 31 overnight gaps (Oct-Nov 2026) the unconditional
+    close-to-open move was **+10.5 bp** with a per-day t of 1.1 - and the cash
+    round trip is ~26 bp of STT, stamp, exchange and DP charges plus slippage.
+    The momentum gate below (1%+ day) lifted it to **+17.7 bp**, still short of
+    the bill. The screen is in ``docs/BTST.md``; this is a rule to test, not a
+    recommendation.
+
+    Why the clock and not "the last bar of the day": knowing that a bar *is* the
+    last before the close needs the next bar's date, which is lookahead. Every
+    time used here is a clock time, so the signal at 15:15 on a truncated series
+    is identical to the one on the full series.
+    """
+
+    defaults: Dict[str, Any] = {
+        #: timezone for the HH:MM parameters; None uses the frame's own clock
+        "session_tz": "Asia/Kolkata",
+        #: decision bar - the last bar before the closing print
+        "signal_tod": "15:15",
+        #: first bar of the next session, filled at its open
+        "exit_tod": "09:15",
+        #: the bar carrying the official closing price (the flat close marker)
+        "close_tod": "15:25",
+        #: long only when today's move from the previous close is at least this
+        "min_day_return": 0.01,
+        #: skip blow-off/limit-up closes: no fill, and the gap tends to fade
+        "max_day_return": 0.08,
+        #: require the decision close in at least this fraction of the day's range
+        "min_close_pos": 0.0,
+        #: optional trend gate: close above this EMA of session closes, rising
+        #: (0 disables; needs ``trend_ema`` completed sessions of warm-up)
+        "trend_ema": 0,
+        "max_bars_in_trade": None,   # the overnight exit is the exit
+    }
+
+    #: a 31-session sample is not a search space
+    grid: Dict[str, tuple] = {}
+
+    risk_overrides: Dict[str, Any] = {
+        "allow_short": False,
+        "max_position_pct": 1.0,
+    }
+
+    @staticmethod
+    def _parse_tod(hhmm: str) -> int:
+        hh, mm = str(hhmm).split(":")
+        return int(hh) * 60 + int(mm)
+
+    def signals(self, df: pd.DataFrame, bias: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+        p = self.params
+        out = blank_signals(df)
+        n = len(df)
+        #: the engine fills this column at the bar's open
+        out["exit_open"] = 0.0
+        idx = df.index
+        if n == 0 or not isinstance(idx, pd.DatetimeIndex):
+            return out
+
+        tz = p.get("session_tz")
+        local = idx.tz_convert(tz) if (tz and idx.tz is not None) else idx
+        tod = (local.hour * 60 + local.minute).to_numpy()
+        signal_cut = self._parse_tod(p["signal_tod"])
+        exit_cut = self._parse_tod(p["exit_tod"])
+        close_cut = self._parse_tod(p["close_tod"])
+        if not (exit_cut < signal_cut < close_cut):
+            raise ValueError(
+                f"{self.name}: need exit_tod < signal_tod < close_tod, got "
+                f"{p['exit_tod']} / {p['signal_tod']} / {p['close_tod']}"
+            )
+
+        # A flat at the next open is an order on the first bar of every session.
+        out.loc[tod == exit_cut, "exit_open"] = 1.0
+        # No stop and no target: -inf/+inf are the engine's sentinels for that.
+        out["stop"] = -np.inf
+        out["target"] = np.inf
+
+        cl = df["close"].to_numpy(dtype="float64")
+        hi = df["high"].to_numpy(dtype="float64")
+        lo = df["low"].to_numpy(dtype="float64")
+
+        # Official closes, in order, and the EMA of them after k completed
+        # sessions. Built from past bars only; a signal at bar i reads level k
+        # where k is the number of closes STRICTLY BEFORE i.
+        close_idx = np.flatnonzero(tod == close_cut)
+        closes = cl[close_idx]
+        alpha = (2.0 / (float(p["trend_ema"]) + 1.0)) if float(p["trend_ema"]) > 0 else None
+        levels = np.full(len(closes) + 1, np.nan)
+        if alpha is not None:
+            for k in range(1, len(closes) + 1):
+                prev = levels[k - 1]
+                levels[k] = (closes[k - 1] if not np.isfinite(prev)
+                             else prev + alpha * (closes[k - 1] - prev))
+
+        # Session start for every bar: the most recent opening bar at or before it.
+        at_open = np.flatnonzero(tod == exit_cut)
+        start_of = np.zeros(n, dtype=np.int64)
+        j = 0
+        for i in range(n):
+            if j < len(at_open) and at_open[j] == i:
+                start_of[i] = i
+                j += 1
+            elif i > 0:
+                start_of[i] = start_of[i - 1]
+
+        sig = np.zeros(n)
+        tags = [""] * n
+        min_ret = float(p["min_day_return"])
+        max_ret = float(p["max_day_return"])
+        min_pos = float(p["min_close_pos"])
+        need = int(p["trend_ema"])
+
+        for i in np.flatnonzero(tod == signal_cut):
+            k = int(np.searchsorted(close_idx, i))      # completed sessions before i
+            if k < 1:
+                continue
+            prev_close = float(closes[k - 1])
+            if not (prev_close > 0 and np.isfinite(cl[i])):
+                continue
+            day_ret = cl[i] / prev_close - 1.0
+            s = int(start_of[i])
+            hi_win = float(np.nanmax(hi[s:i + 1]))
+            lo_win = float(np.nanmin(lo[s:i + 1]))
+            if not (hi_win > lo_win):
+                continue
+            close_pos = (cl[i] - lo_win) / (hi_win - lo_win)
+            if not (min_ret <= day_ret <= max_ret) or close_pos < min_pos:
+                continue
+            if need > 0:
+                if k < need or not (np.isfinite(levels[k]) and np.isfinite(levels[k - 1])):
+                    continue
+                if not (cl[i] > levels[k] and levels[k] > levels[k - 1]):
+                    continue
+            sig[i] = 1.0
+            tags[i] = "btst"
+
+        out["signal"] = sig
+        out["tag"] = tags
         return out

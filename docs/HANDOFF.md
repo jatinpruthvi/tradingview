@@ -183,7 +183,40 @@ Zero price series in the repo. 24h market with no opening auction, so ORB would
 need a London/NY session anchor the repo does not model for FX.
 
 Structural conclusion: ORB belongs on session-bounded exchanges with a real opening
-auction (NSE, US equities, MCX). FX and crypto are the worst fit, not the best.
+aucation (NSE, US equities, MCX). FX and crypto are the worst fit, not the best.
+
+### BTST — buy the closing print, sell the next open (`docs/BTST.md`)
+
+Same cache, same 33 complete sessions, 16 names. The signal is long when the
+15:15 close is +1% to +8% over the previous official close; buy at the 15:25
+close print, sell at the next 09:15 open (engine column `exit_open`, a
+market-on-open fill). 125 trades over 386 actionable name-days; the gap table is
+built independently from the bars and the screen asserts it reconciles with the
+engine to 0.1 bp.
+
+| regime | gross/trade | bill/trade | net/trade | mean account | net+ |
+|:--|--:|--:|--:|--:|--:|
+| cash delivery | +15.5 bp | ~31 bp | **−15.5 bp** | **−1.19%** | 4/16 |
+| stock futures | +15.5 bp | ~8.2 bp | **+7.3 bp** | **+0.58%** | 9/16 |
+| buy & hold | - | - | - | +15.32% | - |
+
+The unconditional overnight drift on this window is +8.6 bp, so the futures row
+is that drift, not stock selection. Two data facts worth keeping: closing
+strength is anti-predictive (top-quartile close = −2.8 bp, 43% win), and the big
+gaps follow *down* days but with no daily t-stat (0.21). The practical result is
+the cost test: 31 bp is a hurdle almost no signal clears in cash delivery.
+
+**A config bug was found and fixed on the way.** `load_config` layer-merged the
+style's `strategy.params` underneath a preset that switched strategy, so this
+preset inherited `smc_trend`'s eleven parameters *and* `entry: 1m` - which is why
+it took zero trades from the CLI while working in-process. `src/tvlab/config.py`
+now replaces the parameter map when a layer switches strategy (presets that keep
+the style's strategy still inherit its compatible defaults), pinned by
+`tests/test_config_preset_switch.py`. While chasing it, `test_mcx_power`'s
+zero-drift control was found asserting `avg_r < 0` per seed - an outlier one-lot
+can flip a seed's average R while the book still loses; it now asserts the book
+loses (`ret_pct < 0`, `pf < 1`) and leaves avg_r's sign to the planted arms.
+Both behaviours were confirmed identical before and after the config fix.
 
 ## 6. Next task (was in flight, interrupted)
 

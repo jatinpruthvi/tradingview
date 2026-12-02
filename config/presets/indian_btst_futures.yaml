@@ -1,0 +1,59 @@
+# Preset: NSE stock-futures BTST - the same rule at the futures cost stack
+#
+# Identical signal to config/presets/indian_btst_delivery.yaml. Only the cost
+# stack changes, and it is the whole argument for expressing an overnight view
+# in futures rather than in cash:
+#
+#   STT 1.25 (sell only) + NSE F&O txn 0.38 + stamp 0.2 (buy only) +
+#   brokerage ~0.5 + SEBI/GST ~0.15  =  ~1.6 bp per side  ->  ~3 bp round trip
+#
+# against ~26 bp for delivery. With 2.5 bp of slippage per fill the hurdle is
+# ~8 bp per trade instead of ~31 bp. That is the difference between a rule that
+# cannot pay its bill and one that might.
+#
+# Caveats, both real:
+#   * The bars are cash prices. A future trades at a basis to cash (cost of
+#     carry, dividends, borrow), and the basis converges into expiry; this run
+#     does not model it. For a one-night hold the basis moves little, but it is
+#     not zero.
+#   * `max_leverage: 1.0` deliberately ignores futures margin (~20%). Leverage
+#     scales the return on margin, not the trade's P&L per unit notional, and
+#     mixing the two hides which one is doing the work.
+
+universe:
+  nse_index: SECURITIES IN F&O
+  max_symbols: 0
+
+risk:
+  allow_short: false
+  max_position_pct: 1.0
+  max_leverage: 1.0
+  max_open_positions: 16
+  max_correlated_positions: 16
+  daily_loss_limit_pct: 0.02
+
+costs:
+  fee_bps: 1.6
+  slippage_bps: 2.5
+
+timeframe:
+  execution: 5m
+  bias: null
+
+backtest:
+  entry_on_next_open: true
+  max_bars_in_trade: null
+
+strategy:
+  name: buy_today_sell_tomorrow
+  params_for: buy_today_sell_tomorrow
+  params:
+    session_tz: "Asia/Kolkata"
+    signal_tod: "15:15"
+    exit_tod: "09:15"
+    close_tod: "15:25"
+    min_day_return: 0.01
+    max_day_return: 0.08
+    min_close_pos: 0.0
+    trend_ema: 0
+    max_bars_in_trade: null

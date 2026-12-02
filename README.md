@@ -717,7 +717,7 @@ universe scanner  ->  signal engine  ->  backtester  ->  validation stack  ->  r
 | Data | `data/` | synthetic, CSV/Parquet, ccxt, yfinance, NSE, TradingView scanner (universe **and** fundamentals). Cached, validated, resampled. |
 | Indicators | `indicators/` | technical + **lag-safe** smart-money concepts, cross-checked against the vendored reference |
 | Risk | `risk/sizing.py` | risk-per-trade sizing, position caps, drawdown throttle and halt |
-| Strategies | `strategy/` | registry + 4 setups: `smc_trend`, `ema_pullback`, `donchian_breakout`, `buy_and_hold` |
+| Strategies | `strategy/` | registry + 6 setups: `smc_trend`, `ema_pullback`, `donchian_breakout`, `orb`, `buy_today_sell_tomorrow`, `buy_and_hold` |
 | Backtest | `backtest/engine.py` | next-open fills, pessimistic intrabar resolution, fees + slippage both legs, mark-to-market |
 | Statistics | `backtest/{walkforward,montecarlo,metrics}` | walk-forward, block bootstrap, deflated Sharpe |
 | Validation | `validation/` | lookahead audit, permutation nulls, pattern recovery |

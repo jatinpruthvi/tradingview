@@ -477,6 +477,8 @@ def load_config(
     if config_path:
         layers.append(Path(config_path))
 
+    #: which strategy the merged ``strategy.params`` map belongs to
+    params_owner = ""
     for layer in layers:
         data = load_yaml(layer)
         if not data and layer not in (CONFIG_DIR / "default.yaml",):
@@ -491,7 +493,40 @@ def load_config(
                     f"No style config '{style}'. Available: "
                     f"{sorted(p.stem for p in (CONFIG_DIR / 'styles').glob('*.yaml'))}"
                 )
+        incoming = (data or {}).get("strategy") or {}
         merged = _deep_merge(merged, data)
+        if not data:
+            continue
+        name = incoming.get("name") or params_owner
+        declared = incoming.get("params_for")
+        params = incoming.get("params") or {}
+        if incoming.get("name") and declared and declared != incoming["name"]:
+            # the layer says "this map is another strategy's": leave it alone, and
+            # ``build_strategy`` will ignore it for the name we now run
+            continue
+        if not incoming.get("name"):
+            owner = declared or params_owner
+            if owner == name or not owner:
+                if params:
+                    params_owner = owner or name
+                continue
+            # a bare ``strategy.name`` switch: the old map is stale
+            merged["strategy"] = dict(merged["strategy"], name=name,
+                                      params={}, params_for=name)
+            params_owner = name
+            continue
+        if params and params_owner and params_owner != name:
+            # A strategy switch is a whole new payload, not a patch. Deep-merging
+            # the maps left ``smc_trend``'s eleven parameters underneath the BTST
+            # preset's nine, so the preset looked like its own strategy (name,
+            # params_for) while ``build_strategy`` ran it with the style's noise -
+            # and the log only said "ignoring unknown params".
+            merged["strategy"] = dict(merged["strategy"],
+                                      params=copy.deepcopy(params))
+        merged["strategy"] = dict(merged["strategy"],
+                                  params_for=(declared or name))
+        if params:
+            params_owner = name
 
     cfg = from_dict(merged)
     if style:

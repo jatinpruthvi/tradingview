@@ -1,0 +1,66 @@
+# Preset: NSE cash BTST - buy the closing print, sell the next open (delivery)
+#
+# Use with:
+#   tvlab study --market indian_equities --style intraday \
+#     --config config/presets/indian_btst_delivery.yaml --data-source csv
+#   tvlab variants --market indian_equities --style intraday \
+#     --config config/presets/indian_btst_delivery.yaml --data-source csv
+#
+# Costs are the CASH DELIVERY stack, not the ~9 bp MIS stack in
+# config/presets/indian_orb_mis.yaml. STT is 10 bp on BOTH legs of a delivery
+# trade, so it alone is 20 bp of the round trip. Per side:
+#
+#   STT 10.0 + NSE txn 0.3 + stamp 0.75 (buy only) + DP ~1.8 (sell only, on a
+#   Rs 50k position) + SEBI/GST ~0.1  =  ~13.0 bp   ->  ~26 bp round trip
+#
+# Add 2.5 bp of adverse slippage per fill and the trade must clear ~31 bp before
+# it makes a rupee. DP is an absolute charge, so the bill falls to ~24 bp on a
+# Rs 1 lakh position; it never falls below the 20 bp of STT.
+#
+# `signal_tod: 15:15` because NSE's 5m chart feed's last real bar is 15:15 - the
+# 15:25 bar is a flat close-print marker, and the engine's next-open fill lands
+# on it. On a feed with a real 15:20 bar, set signal_tod: "15:20".
+
+universe:
+  nse_index: SECURITIES IN F&O
+  max_symbols: 0
+
+risk:
+  allow_short: false
+  # The engine's notional cap. In a multi-symbol run the allocator weights each
+  # name at 1/N and this cap must be at least that weight, or the position is
+  # clipped twice (see docs/MCX_COMMODITIES.md). 1.0 means "the allocator decides".
+  max_position_pct: 1.0
+  max_leverage: 1.0
+  # Overnight large caps are one correlated beta bet. The screen runs every name
+  # as its own account; a live book should tighten these deliberately rather
+  # than inherit a cap that silently deletes the cross-section.
+  max_open_positions: 16
+  max_correlated_positions: 16
+  daily_loss_limit_pct: 0.02
+
+costs:
+  fee_bps: 13.0
+  slippage_bps: 2.5
+
+timeframe:
+  execution: 5m
+  bias: null          # the rule reads the execution frame only
+
+backtest:
+  entry_on_next_open: true
+  max_bars_in_trade: null
+
+strategy:
+  name: buy_today_sell_tomorrow
+  params_for: buy_today_sell_tomorrow
+  params:
+    session_tz: "Asia/Kolkata"
+    signal_tod: "15:15"
+    exit_tod: "09:15"
+    close_tod: "15:25"
+    min_day_return: 0.01
+    max_day_return: 0.08
+    min_close_pos: 0.0
+    trend_ema: 0
+    max_bars_in_trade: null
