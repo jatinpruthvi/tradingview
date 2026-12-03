@@ -2382,6 +2382,10 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
               help="scan NIFTY + top N liquid NSE F&O stocks when --symbols omitted (0 uses static 16)")
 @click.option("--no-delivery", is_flag=True, help="skip prior-session NSE delivery % lookup")
 @click.option("--cached", is_flag=True, help="reuse cached 5m/1d bars instead of live fetch")
+@click.option("--weak", is_flag=True,
+              help="relaxed liquidity/spread thresholds for monthly stock options + liquid 0.45-0.70 delta strike picker (default: strict strong mode)")
+@click.option("--approved-only", is_flag=True,
+              help="show only approved setups with complete entry and exit plan")
 @click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
 @click.option("--log", "log_to", type=click.Path(path_type=Path),
               default=DEFAULT_SCAN_LOG, show_default=False,
@@ -2394,38 +2398,57 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
                  max_cost_pct, max_delivery, losing_time_stop, max_chase,
                  stop_mode, min_dte_index, min_rv20, max_idx_rv20, engine,
                  confirm_close, risk_pct, max_prem_pct, capital,
-                 chain_source, top_fo, no_delivery, cached, as_json,
-                 log_to, no_log) -> None:
+                 chain_source, top_fo, no_delivery, cached, weak,
+                 approved_only, as_json, log_to, no_log) -> None:
     """Scan live NSE F&O stocks and NIFTY for option-buying setups."""
     import json as _json
+    from click.core import ParameterSource
 
     from .screener.options_scan import OptionFilterConfig, scan_live_options
 
     cfg = _cfg(market, style, config, ())
     syms = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
-    rules = OptionFilterConfig(
-        max_chase_ratio=max_chase if max_chase > 0 else None,
-        stop_mode=stop_mode,
-        min_dte_index=min_dte_index,
-        min_rv20_pct=min_rv20 if min_rv20 > 0 else None,
-        max_rv20_pct_index=max_idx_rv20 if max_idx_rv20 > 0 else None,
-        confirm_close=confirm_close,
-        max_entry_r=max_entry_r,
-        min_strong_wall_dist_pct=min_wall_dist,
-        require_htf_alignment=not no_htf,
-        min_option_volume=min_vol,
-        min_option_oi=min_oi,
-        max_spread_pct=max_spread,
-        max_iv_rv_ratio=max_iv_rv,
-        min_top_book_lots=min_top_lots,
-        max_cost_pct_of_prem=max_cost_pct,
-        max_prev_delivery_pct=max_delivery,
-        losing_time_stop_fraction=losing_time_stop,
-        capital=capital,
-        risk_per_trade=risk_pct,
-        max_premium_pct=max_prem_pct,
-        include_delivery=not no_delivery,
-    )
+    common_kw: Dict[str, Any] = {
+        "max_chase_ratio": max_chase if max_chase > 0 else None,
+        "stop_mode": stop_mode,
+        "min_dte_index": min_dte_index,
+        "min_rv20_pct": min_rv20 if min_rv20 > 0 else None,
+        "max_rv20_pct_index": max_idx_rv20 if max_idx_rv20 > 0 else None,
+        "confirm_close": confirm_close,
+        "max_entry_r": max_entry_r,
+        "min_strong_wall_dist_pct": min_wall_dist,
+        "require_htf_alignment": not no_htf,
+        "max_iv_rv_ratio": max_iv_rv,
+        "min_top_book_lots": min_top_lots,
+        "max_cost_pct_of_prem": max_cost_pct,
+        "max_prev_delivery_pct": max_delivery,
+        "losing_time_stop_fraction": losing_time_stop,
+        "capital": capital,
+        "risk_per_trade": risk_pct,
+        "max_premium_pct": max_prem_pct,
+        "include_delivery": not no_delivery,
+    }
+    if weak:
+        ctx = click.get_current_context(silent=True)
+        def _explicit(param: str) -> bool:
+            return ctx is not None and ctx.get_parameter_source(param) == ParameterSource.COMMANDLINE
+        if _explicit("min_vol"):
+            common_kw["min_option_volume"] = min_vol
+            common_kw["stock_min_option_volume"] = min_vol
+        if _explicit("min_oi"):
+            common_kw["min_option_oi"] = min_oi
+            common_kw["stock_min_option_oi"] = min_oi
+        if _explicit("max_spread"):
+            common_kw["max_spread_pct"] = max_spread
+            common_kw["stock_max_spread_pct"] = max_spread
+        rules = OptionFilterConfig.weak(**common_kw)
+    else:
+        rules = OptionFilterConfig(
+            min_option_volume=min_vol,
+            min_option_oi=min_oi,
+            max_spread_pct=max_spread,
+            **common_kw,
+        )
     http = _chain_client()
     with console.status("scanning live option-buying setups..."):
         rows, errors = scan_live_options(
@@ -2443,11 +2466,13 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
             )
 
     if as_json:
-        click.echo(_json.dumps({
+        out_payload: Dict[str, Any] = {
             "approved": [r.to_dict() for r in rows if r.approved],
-            "all": [r.to_dict() for r in rows],
             "errors": errors,
-        }, indent=2, default=str))
+        }
+        if not approved_only:
+            out_payload["all"] = [r.to_dict() for r in rows]
+        click.echo(_json.dumps(out_payload, indent=2, default=str))
         return
 
     approved = [r for r in rows if r.approved]
@@ -2480,13 +2505,24 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
             return "-"
         return f"{prefix}{lo:,.2f}-{hi:,.2f}"
 
+    def _flow_lbl(r) -> str:
+        wf = getattr(r, "wall_flow", None)
+        pcr_o = getattr(r, "oi_pcr", None)
+        pcr_v = getattr(r, "vol_pcr", None)
+        if not wf and pcr_o is None:
+            return "-"
+        pcr_txt = f"{pcr_o:.2f}" if pcr_o is not None else "-"
+        if pcr_v is not None:
+            pcr_txt = f"{pcr_txt}/{pcr_v:.2f}"
+        return f"{wf or '-'} ({pcr_txt})"
+
     cols = (
         ("symbol", "left", 0), ("action", "center", 0), ("contract", "left", 0),
         ("opt_ltp (bid/ask)", "right", 0), ("buy_limit", "right", 0),
         ("delta", "right", 1), ("iv/rv", "right", 1),
         ("spread%", "right", 1), ("curR", "right", 0),
         ("spot_stop", "right", 2), ("prem_stop", "right", 1), ("prem_tgt", "right", 2),
-        ("lots(depth)", "right", 3), ("cost%", "right", 3),
+        ("flow (pcr oi/vol)", "left", 2), ("lots(depth)", "right", 3), ("cost%", "right", 3),
     )
     body = []
     for r in approved:
@@ -2499,7 +2535,7 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
             _cell(r.delta), _cell(r.iv_rv_ratio),
             _cell(r.spread_pct), _pct(r.cur_r),
             _cell(r.underlying_stop), _cell(sl_px), _cell(tp_px),
-            _lots_depth_lbl(r), _cell(r.cost_pct_of_prem),
+            _flow_lbl(r), _lots_depth_lbl(r), _cell(r.cost_pct_of_prem),
         ])
     _print_fitted(
         f"Approved option-buying picks ({len(approved)}/{len(rows)})", cols, body,
@@ -2507,20 +2543,9 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
     )
 
     if approved:
-        console.print("\n[green]Execution Plan (Approved):[/green]")
-        for r in approved:
-            sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
-            tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
-            lots_txt = f" | Qty={r.recommended_lots} lots" if r.recommended_lots else ""
-            console.print(
-                f"  • [bold]{r.symbol} {r.action}[/bold]: {_contract_lbl(r)} | "
-                f"BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} (zone ₹{_zone_lbl(r.opt_entry_low, r.opt_entry_high)}, "
-                f"spot {_zone_lbl(r.spot_entry_low, r.spot_entry_high)}){lots_txt} | "
-                f"EXIT: SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST"
-                f" | limit: {r.opt_fill_status or 'unknown'}"
-            )
+        _print_option_execution_plans(approved, title="Execution Plan (Approved):")
 
-    if vetoed:
+    if vetoed and not approved_only:
         cols = (
             ("symbol", "left", 0), ("action", "center", 0), ("contract", "left", 0),
             ("opt_ltp", "right", 0), ("buy_limit", "right", 0),
@@ -2539,7 +2564,7 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
             ])
         _print_fitted("Filtered / vetoed candidates (with contract & option price)",
                       cols, body, hint="`--json` prints every field", wrap=("vetoes",))
-    if not approved:
+    if not approved and not approved_only:
         near_miss = [
             r for r in vetoed
             if r.option_ltp is not None and r.vetoes
@@ -2694,6 +2719,650 @@ def _print_market_clock(cfg: AppConfig) -> None:
             "the universe looks like underlyings or continuous series[/yellow]"
         )
     console.print()
+
+
+@cli.group("delivery")
+def delivery() -> None:
+    """Weekly fundamental shortlist & 1W-1M Top-500 equity delivery swing tools."""
+
+
+@delivery.command("weekly")
+@click.option("--min-mcap", type=float, default=3000.0, show_default=True,
+              help="min market cap in INR crores")
+@click.option("--min-roe", type=float, default=10.0, show_default=True,
+              help="min ROE %")
+@click.option("--blackout-days", type=int, default=7, show_default=True,
+              help="exclude stocks reporting earnings within N days")
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
+              help="watchlist JSON path (default: data/watchlists/nifty500_delivery_weekly.json)")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def delivery_weekly(min_mcap, min_roe, blackout_days, out_path, as_json) -> None:
+    """Refresh the weekly sector-aware NIFTY 500 fundamental watchlist."""
+    import json as _json
+    from .screener.delivery_swing import (
+        DEFAULT_WEEKLY_WATCHLIST,
+        DeliveryWatchlistConfig,
+        refresh_weekly_watchlist,
+    )
+
+    wcfg = DeliveryWatchlistConfig(
+        min_market_cap_cr=min_mcap,
+        min_roe_pct=min_roe,
+        earnings_blackout_days=blackout_days,
+    )
+    target = out_path or DEFAULT_WEEKLY_WATCHLIST
+    with console.status("refreshing NIFTY 500 weekly fundamental watchlist..."):
+        payload = refresh_weekly_watchlist(cfg=wcfg, out_path=target)
+
+    if as_json:
+        click.echo(_json.dumps(payload, indent=2, default=str))
+        return
+
+    console.print(
+        f"[bold green]Weekly Watchlist Updated[/bold green] ({payload['as_of_date']} -> valid until {payload['valid_until']})"
+    )
+    console.print(
+        f"  {payload['nse_index']}: {payload['passed_count']} / {payload['snapshots_fetched']} passed "
+        f"(Finance={payload['finance_passed']}, Non-Finance={payload['non_finance_passed']})"
+    )
+    console.print(f"  Saved: {target}")
+    if payload.get("veto_summary"):
+        console.print(f"  Filtered out: {payload['veto_summary']}")
+
+
+@delivery.command("scan")
+@click.option("--symbols", default=None,
+              help="comma-separated NSE symbols (default: cached weekly NIFTY 500 shortlist)")
+@click.option("--capital", type=float, default=100_000.0, show_default=True,
+              help="account capital in INR used for slot sizing")
+@click.option("--max-slots", type=int, default=8, show_default=True,
+              help="max open portfolio positions (slot = capital / max_slots)")
+@click.option("--max-per-sector", type=int, default=2, show_default=True,
+              help="max picks selected from the same sector")
+@click.option("--min-turnover", type=float, default=15.0, show_default=True,
+              help="min 20d median daily traded value in INR crores")
+@click.option("--max-gap", type=float, default=1.5, show_default=True,
+              help="max % open gap above ref close for next-session entry")
+@click.option("--refresh-weekly", is_flag=True,
+              help="force-refresh the weekly NIFTY 500 fundamental watchlist first")
+@click.option("--live-bar", is_flag=True,
+              help="include today's forming daily bar before 15:30 IST (default: completed sessions only)")
+@click.option("--cached", is_flag=True, help="reuse cached 1d bars instead of network fetch")
+@click.option("--approved-only", is_flag=True,
+              help="show only approved setups with complete entry and exit plan")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def delivery_scan(symbols, capital, max_slots, max_per_sector, min_turnover,
+                  max_gap, refresh_weekly, live_bar, cached, approved_only, as_json) -> None:
+    """Scan Top-500 delivery universe for 1W-1M Donchian(20)+RS20+Breadth & SMC Sweep setups."""
+    import json as _json
+    from .screener.delivery_swing import DeliveryScanConfig, scan_delivery_swing
+
+    cfg = _cfg("indian_equities", "position", None, ())
+    syms = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    scfg = DeliveryScanConfig(
+        min_turnover_cr=min_turnover,
+        max_open_gap_pct=max_gap,
+        capital=capital,
+        max_slots=max_slots,
+        max_per_sector=max_per_sector,
+    )
+    with console.status("scanning Top-500 1W-1M delivery swing setups..."):
+        rows, meta = scan_delivery_swing(
+            cfg, syms, use_cache=cached, refresh_weekly=refresh_weekly,
+            scan_cfg=scfg, include_live_bar=live_bar,
+        )
+
+    if as_json:
+        out_payload: Dict[str, Any] = {
+            "approved": [r.to_dict() for r in rows if r.approved],
+            "selected": [r.to_dict() for r in rows if r.portfolio_selected],
+            "meta": meta,
+        }
+        if not approved_only:
+            out_payload["all"] = [r.to_dict() for r in rows]
+        click.echo(_json.dumps(out_payload, indent=2, default=str))
+        return
+
+    b_pct = meta.get("breadth_pct")
+    b_str = f"{b_pct:.1f}%" if b_pct is not None else "-"
+    b_tag = "[green]ON (>=45%)[/green]" if meta.get("breadth_ok") else "[yellow]OFF (<45%, SMC_SWEEP only)[/yellow]"
+    basis = "LIVE forming bar" if meta.get("live_bar") else "last completed daily close"
+    console.print(
+        f"[bold]1W-1M Delivery Swing Scan[/bold] | Bar: {meta.get('as_of_date') or '-'} ({basis}) | "
+        f"Loaded: {meta.get('universe_loaded', 0)} stocks | Market Breadth: {b_str} -> Donchian {b_tag}"
+    )
+
+    approved = [r for r in rows if r.approved]
+    vetoed = [r for r in rows if not r.approved]
+
+    def _make_rows(items):
+        out = []
+        for r in items:
+            tag = "* PICK" if r.portfolio_selected else ("OK" if r.approved else "-")
+            rs_lbl = f"{r.rs_pct:.0f}%" if r.rs_pct is not None else "-"
+            out.append([
+                f"{tag} {r.symbol}" if tag != "-" else r.symbol,
+                r.setup,
+                r.sector[:18],
+                rs_lbl,
+                f"{r.close:,.2f}",
+                f"{r.entry_ref:,.2f}..{r.entry_max_open:,.2f}",
+                f"{r.stop_price:,.2f} (-{r.stop_pct:.1f}%)",
+                f"{r.target_price:,.2f} (+{r.target_pct:.1f}%)",
+                f"{r.max_hold_days}d",
+                f"{r.recommended_shares} ({r.slot_notional_inr:,.0f})",
+                ", ".join(r.vetoes) or "APPROVED",
+            ])
+        return out
+
+    cols = [
+        ("Symbol", "left", -1),
+        ("Setup", "left", 1),
+        ("Sector", "left", 3),
+        ("RS%", "right", 0),
+        ("Close", "right", -1),
+        ("Next-Open Zone", "right", 0),
+        ("Stop Loss", "right", 0),
+        ("Target 2.5R", "right", 0),
+        ("MaxHold", "right", 2),
+        ("Qty (Slot INR)", "right", 2),
+        ("Status / Vetoes", "left", 1),
+    ]
+    if approved:
+        _print_fitted(
+            f"APPROVED 1W-1M Delivery Signals ({len(approved)} total; '* PICK' respects {max_slots} slots & max {max_per_sector}/sector)",
+            cols, _make_rows(approved), wrap={"Status / Vetoes"}, hint="pass --json for full rows",
+        )
+        _print_delivery_execution_plans(approved, title="Delivery Execution Plan (Approved):")
+    else:
+        console.print("[yellow]No approved 1W-1M delivery setups on this scan.[/yellow]")
+
+    if vetoed and not approved_only:
+        _print_fitted(
+            f"Watchlist / Vetoed Breakouts ({len(vetoed)})",
+            cols, _make_rows(vetoed[:20]), wrap={"Status / Vetoes"}, hint="pass --json for all vetoed rows",
+        )
+
+
+def _print_option_execution_plans(
+    items: Sequence[Any],
+    *,
+    title: str = "Execution Plan (Approved):",
+    tier_map: Optional[Mapping[Tuple[str, str], str]] = None,
+) -> None:
+    """Print complete entry, stop, target, and square-off details for approved options."""
+    console.print(f"\n[green]{title}[/green]")
+    for r in items:
+        k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+        c_lbl = f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or ''}".strip()
+        sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
+        tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
+        lots_txt = f" | Qty={r.recommended_lots} lots" if r.recommended_lots else ""
+        tier = (tier_map or {}).get((r.symbol, r.setup))
+        tier_txt = f"[{tier}] " if tier else ""
+        opt_zone = (
+            f"₹{r.opt_entry_low:,.2f}-{r.opt_entry_high:,.2f}"
+            if (r.opt_entry_low is not None and r.opt_entry_high is not None) else "-"
+        )
+        spot_zone = (
+            f"{r.spot_entry_low:,.2f}-{r.spot_entry_high:,.2f}"
+            if (r.spot_entry_low is not None and r.spot_entry_high is not None) else "-"
+        )
+        flow_txt = f" | flow={r.wall_flow}" if getattr(r, "wall_flow", None) else ""
+        pcr_txt = f" (OI PCR={r.oi_pcr:.2f})" if getattr(r, "oi_pcr", None) is not None else ""
+        console.print(
+            f"  • {tier_txt}[bold]{r.symbol} {r.action}[/bold]: {c_lbl} (LTP ₹{_cell(r.option_ltp)}, Δ={_cell(r.delta)}, IV/RV={_cell(r.iv_rv_ratio)})\n"
+            f"    ENTRY: BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} (opt zone {opt_zone}, spot {spot_zone}, {r.opt_fill_status or 'unknown'}){lots_txt}\n"
+            f"    EXIT:  SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST{flow_txt}{pcr_txt}"
+        )
+
+
+def _print_delivery_execution_plans(
+    items: Sequence[Any],
+    *,
+    title: str = "Delivery Swing Execution Plan (Approved):",
+    overlay_map: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Print complete next-open entry zone, ATR stop, 2.5R target, and hold horizon."""
+    console.print(f"\n[green]{title}[/green]")
+    for r in items:
+        pick_lbl = "* PICK" if r.portfolio_selected else "APPROVED"
+        rs_txt = f"RS {r.rs_pct:.0f}%" if r.rs_pct is not None else "RS -"
+        exit_rule = "10d low trail / " if r.setup == "DONCHIAN_20" else ""
+        qty_txt = f"Qty={r.recommended_shares} sh (₹{r.slot_notional_inr:,.0f}, est RT ₹{r.est_rt_cost_inr:,.0f})"
+        console.print(
+            f"  • [{pick_lbl}] [bold]{r.symbol}[/bold] ({r.setup}, {r.sector}, {rs_txt})\n"
+            f"    ENTRY: Next 09:15 Open <= ₹{r.entry_max_open:,.2f} (ref close ₹{r.close:,.2f}, cancel if gap > +1.5%) | {qty_txt}\n"
+            f"    EXIT:  SL ₹{r.stop_price:,.2f} (-{r.stop_pct:.1f}%) | TGT ₹{r.target_price:,.2f} (+{r.target_pct:.1f}%, 2.5R) | {exit_rule}Max Hold {r.max_hold_days}d"
+        )
+        ov = (overlay_map or {}).get(r.symbol)
+        if ov and ov.fo_eligible and ov.option_ltp is not None:
+            k_lbl = int(ov.strike) if (ov.strike is not None and float(ov.strike).is_integer()) else ov.strike
+            sl_opt = round(ov.option_ltp * 0.60, 2)
+            tgt_opt = round(ov.option_ltp * 2.00, 2)
+            console.print(
+                f"    F&O ALT: {ov.expiry or ''} {k_lbl} CE ({ov.dte or '-'}d) | LTP ₹{ov.option_ltp:,.2f} "
+                f"(Δ={_cell(ov.delta)}, spr={_cell(ov.spread_pct)}%, IV/RV={_cell(ov.iv_rv_ratio)}, flow={ov.wall_flow or '-'}) | "
+                f"Opt SL ₹{sl_opt:,.2f} / TGT ₹{tgt_opt:,.2f}"
+            )
+
+
+def _live_btst_feed(creds_file: Path):
+    """The Fyers quote feed for the BTST watch, or ``None`` when it cannot sign in.
+
+    The watch is informational, so a missing session falls back to the cached
+    bars instead of failing the whole global scan.
+    """
+    from .data.fyers import load_quote_feed
+
+    try:
+        feed = load_quote_feed(creds_file=creds_file)
+    except Exception as exc:  # noqa: BLE001 - the watch is optional, the scan is not
+        console.print(f"BTST watch: no Fyers feed ({exc}); using cached bars")
+        return None
+    if feed.credentials is None:
+        console.print("BTST watch: no Fyers credentials; using cached bars "
+                      "(set FYERS_APP_ID/FYERS_SECRET_ID/FYERS_PIN or pass --fyers-creds)")
+        return None
+    if not feed.ensure_session():
+        console.print("BTST watch: no Fyers session; using cached bars "
+                      "(set FYERS_FY_ID/FYERS_PIN/FYERS_TOTP_SECRET, or run scripts/fyers_login.py)")
+        return None
+    return feed
+
+
+@cli.command("global")
+@click.option("--top-fo", type=int, default=40, show_default=True,
+              help="NIFTY + top N liquid F&O names for intraday option scan")
+@click.option("--capital", type=float, default=100_000.0, show_default=True,
+              help="account capital in INR for lot & delivery slot sizing")
+@click.option("--max-slots", type=int, default=8, show_default=True,
+              help="max delivery swing slots (slot = capital / max_slots)")
+@click.option("--max-per-sector", type=int, default=2, show_default=True,
+              help="max delivery swing picks per sector")
+@click.option("--refresh-weekly", is_flag=True,
+              help="force-refresh weekly NIFTY 500 fundamental shortlist first")
+@click.option("--live-bar", is_flag=True,
+              help="include today's forming 1d candle before 15:30 IST in delivery swing")
+@click.option("--with-btst", is_flag=True,
+              help="include +1%..+8% F&O BTST watch (live Fyers quotes, else cached bars)")
+@click.option("--fyers-creds", type=click.Path(path_type=Path),
+              default=Path("data/cache/creds.env"), show_default=True,
+              help="Fyers creds.env used for the live BTST watch quotes")
+@click.option("--no-swing-options", is_flag=True,
+              help="skip fetching monthly F&O option quotes for delivery picks")
+@click.option("--approved-only", is_flag=True,
+              help="omit watchlists and show only approved picks with Entry/Exit plans")
+@click.option("--cached", is_flag=True, help="reuse cached OHLCV bars")
+@click.option("--no-log", is_flag=True, help="do not append option scan rows to scan_log.jsonl")
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
+              help="optional path to write consolidated JSON report")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
+                    live_bar, with_btst, no_swing_options, approved_only, cached, no_log,
+                    out_path, as_json, fyers_creds) -> None:
+    """Run all NSE option, LTP/COA flow, and Top-500 1W-1M delivery scanners in one pass."""
+    import json as _json
+    from .screener.global_scan import run_global_scan
+
+    cfg_intra = _cfg("indian_equities", "intraday", None, ())
+    cfg_deliv = _cfg("indian_equities", "position", None, ())
+    http = _chain_client()
+    # BTST is the one section measured on the closing print, so it is the one
+    # that wants a live quote feed; without a session it keeps the cached bars.
+    quote_feed = _live_btst_feed(fyers_creds) if (with_btst and not approved_only) else None
+
+    with console.status("running global NSE scan (index COA + options strong/weak + Top-500 delivery)..."):
+        report = run_global_scan(
+            cfg_intra, cfg_deliv,
+            http=http,
+            top_fo=top_fo,
+            capital=capital,
+            max_slots=max_slots,
+            max_per_sector=max_per_sector,
+            refresh_weekly=refresh_weekly,
+            include_live_bar=live_bar,
+            with_btst=False if approved_only else with_btst,
+            quote_feed=quote_feed,
+            include_swing_options=not no_swing_options,
+            use_cache=cached,
+        )
+
+    if not no_log and report.options_all_weak:
+        append_scan_log(DEFAULT_SCAN_LOG, report.options_all_weak)
+
+    payload = report.to_dict()
+    if approved_only:
+        payload["options"].pop("short_covering", None)
+        payload["options"].pop("near_misses", None)
+        payload["btst_watch"] = []
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(_json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+    if as_json:
+        click.echo(_json.dumps(payload, indent=2, default=str))
+        return
+
+    dm = report.delivery_meta or {}
+    b_pct = dm.get("breadth_pct")
+    b_lbl = f"{b_pct:.1f}% ({'ON >=45%' if dm.get('breadth_ok') else 'OFF <45%'})" if b_pct is not None else "-"
+    console.print(
+        f"\n[bold cyan]TVLAB GLOBAL NSE SCAN[/bold cyan] | As-of: {report.as_of_ist} IST | "
+        f"NIFTY 500 Breadth: {b_lbl} | Errors: {len(report.errors)}"
+    )
+
+    # 1. Index LTP / COA / PCR
+    if report.index_ltp:
+        idx_cols = [
+            ("Symbol", "left", -1), ("Exp (DTE)", "left", 2), ("Spot", "right", -1),
+            ("Sup / Res", "center", 1), ("COA", "center", 2), ("EOS / EOR", "center", 2),
+            ("PCR OI/Vol", "right", 0), ("ΔPE-ΔCE (Bias)", "left", 0),
+        ]
+        idx_rows = []
+        for r in report.index_ltp:
+            pcr_s = f"{r.get('oi_pcr') or '-'}/{r.get('vol_pcr') or '-'}"
+            bias = r.get("net_writer_bias")
+            note = r.get("writer_bias_note") or (
+                "SUPPORTS CE/CAPS PE" if isinstance(bias, (int, float)) and bias > 0
+                else ("CAPS CE/FAVORS PE" if isinstance(bias, (int, float)) and bias < 0 else "NEUTRAL")
+            )
+            bias_s = f"{int(bias):+,d} ({note})" if isinstance(bias, (int, float)) else "-"
+            idx_rows.append([
+                str(r.get("symbol") or "-"),
+                f"{r.get('expiry') or '-'} ({r.get('dte') if r.get('dte') is not None else '-'}d)",
+                _cell(r.get("spot")),
+                f"{_cell(r.get('sup_strike'))} / {_cell(r.get('res_strike'))}",
+                str(r.get("coa_regime") or "-"),
+                f"{_cell(r.get('eos'))} / {_cell(r.get('eor'))}",
+                pcr_s,
+                bias_s,
+            ])
+        _print_fitted("1. Index Chain Positioning (NIFTY / BANKNIFTY)", idx_cols, idx_rows, hint="pass --json")
+
+    def _short_flow(wf: Optional[str]) -> str:
+        return {
+            "CALL_SHORT_COVERING": "CALL_COVER",
+            "PUT_SHORT_COVERING": "PUT_COVER",
+            "PUT_SUPPORT_BUILD": "PUT_BUILD",
+            "CALL_WRITING_CAP": "CALL_CAP",
+            "CALL_RESISTANCE_BUILD": "CALL_RES",
+            "PUT_WRITING_FLOOR": "PUT_FLOOR",
+            "CALL_UNWINDING": "CALL_UNW",
+            "PUT_UNWINDING": "PUT_UNW",
+        }.get(wf or "", wf or "-")
+
+    # 2. Intraday Option Buying (Strong + Weak)
+    opt_picks = [(r, "STRONG") for r in report.options_strong_approved] + [
+        (r, "WEAK") for r in report.options_weak_approved
+    ]
+    if opt_picks:
+        opt_cols = [
+            ("Tier", "center", 0), ("Symbol", "left", -1), ("Action", "center", -1),
+            ("Contract", "left", 0), ("LTP", "right", 0), ("Limit", "right", -1),
+            ("Spot SL", "right", 1), ("Opt SL / TGT", "right", 0),
+            ("IV/RV", "right", 2), ("curR", "right", 1), ("Flow (PCR)", "left", 0),
+        ]
+        opt_rows = []
+        for r, tier in opt_picks:
+            sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
+            tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
+            k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+            opt_rows.append([
+                f"[bold green]{tier}[/bold green]" if tier == "STRONG" else f"[cyan]{tier}[/cyan]",
+                r.symbol if r.setup == "ORB" else f"{r.symbol}({r.setup})",
+                r.action,
+                f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or ''}".strip(),
+                _cell(r.option_ltp),
+                _cell(r.opt_entry_limit),
+                _cell(r.underlying_stop),
+                f"{_cell(sl_px)}/{_cell(tp_px)}",
+                _cell(r.iv_rv_ratio),
+                _pct(r.cur_r),
+                f"{_short_flow(r.wall_flow)} ({_cell(r.oi_pcr)})",
+            ])
+        _print_fitted(
+            f"2. Intraday Option-Buying Approved Picks (Strong={len(report.options_strong_approved)}, Weak={len(report.options_weak_approved)})",
+            opt_cols, opt_rows, hint="pass --json",
+        )
+        _print_option_execution_plans(
+            [r for r, _ in opt_picks],
+            title="Intraday Option Execution Plan (Approved):",
+            tier_map={(r.symbol, r.setup): tier for r, tier in opt_picks},
+        )
+    else:
+        console.print("[yellow]2. Intraday Option Buying: 0 approved picks in both Strong and Weak modes.[/yellow]")
+
+    if not approved_only and report.options_short_covering:
+        sc_lbls = ", ".join(
+            f"{c.symbol} {c.action} ({c.wall_flow}, curR={c.cur_r:+.2f}R)"
+            for c in report.options_short_covering[:8] if c.cur_r is not None
+        )
+        if sc_lbls:
+            console.print(f"   [dim]Short-Covering Watch:[/dim] {sc_lbls}")
+
+    overlay_map = {o.symbol: o for o in report.swing_option_overlays}
+
+    # 3. 1W-1M Top-500 Delivery Swing COMBO
+    if report.delivery_selected:
+        del_cols = [
+            ("Pick", "left", -1), ("Setup", "left", 1), ("Sector", "left", 2),
+            ("RS%", "right", 0), ("Close", "right", -1), ("NextOpen <= ", "right", 0),
+            ("Stop Loss", "right", 0), ("Target 2.5R", "right", 0), ("Qty (Slot INR)", "right", 2),
+        ]
+        del_rows = [
+            [
+                f"* {r.symbol}", r.setup, r.sector[:18], f"{r.rs_pct:.0f}%" if r.rs_pct is not None else "-",
+                f"{r.close:,.2f}", f"{r.entry_max_open:,.2f}",
+                f"{r.stop_price:,.2f} (-{r.stop_pct:.1f}%)",
+                f"{r.target_price:,.2f} (+{r.target_pct:.1f}%)",
+                f"{r.recommended_shares} ({r.slot_notional_inr:,.0f})",
+            ]
+            for r in report.delivery_selected
+        ]
+        _print_fitted(
+            f"3. 1W-1M Top-500 Delivery Swing Picks (Bar: {dm.get('as_of_date') or '-'}, {len(report.delivery_selected)} selected / {len(report.delivery_selected) + len(report.delivery_approved)} approved)",
+            del_cols, del_rows, hint="pass --json",
+        )
+        _print_delivery_execution_plans(
+            report.delivery_selected,
+            title="Delivery Swing Execution Plan (* PICK):",
+            overlay_map=overlay_map,
+        )
+    else:
+        console.print("[yellow]3. 1W-1M Top-500 Delivery Swing: 0 selected picks right now.[/yellow]")
+
+    # 4. Swing-to-Options F&O Overlay
+    fo_ov = [o for o in report.swing_option_overlays if o.fo_eligible and o.option_ltp is not None]
+    if fo_ov:
+        ov_cols = [
+            ("Symbol", "left", -1), ("Contract (DTE)", "left", 0), ("Opt LTP", "right", -1),
+            ("Delta", "right", 1), ("Spread%", "right", 1), ("Vol / OI", "right", 1),
+            ("IV/RV", "right", 1), ("Flow (OI PCR)", "left", 1),
+        ]
+        ov_rows = [
+            [
+                o.symbol,
+                f"{o.expiry or ''} {int(o.strike) if o.strike else '-'} CE ({o.dte or '-'}d)",
+                _cell(o.option_ltp), _cell(o.delta), _cell(o.spread_pct),
+                f"{o.option_volume:,d}/{o.option_oi:,d}",
+                _cell(o.iv_rv_ratio), f"{o.wall_flow or '-'} ({_cell(o.oi_pcr)})",
+            ]
+            for o in fo_ov
+        ]
+        _print_fitted("4. Monthly F&O Option Quotes on Delivery Picks", ov_cols, ov_rows, hint="pass --json")
+
+    if not approved_only and with_btst and report.btst_watch:
+        bt_cols = [("Symbol", "left", -1), ("Prev Close", "right", 0), ("Current", "right", 0), ("Chg%", "right", -1), ("Time", "center", 1)]
+        bt_rows = [[b["symbol"], _cell(b["prev_close"]), _cell(b["current"]), f"{b['chg_pct']:+.2f}%", b["as_of_ist"]] for b in report.btst_watch[:10]]
+        _print_fitted("5. BTST +1%..+8% F&O Watch (Futures cost-test only; skip Cash Delivery)", bt_cols, bt_rows, hint="pass --json")
+
+
+@cli.command("approved")
+@click.option("--top-fo", type=int, default=40, show_default=True,
+              help="NIFTY + top N liquid F&O names for intraday option scan")
+@click.option("--capital", type=float, default=100_000.0, show_default=True,
+              help="account capital in INR for lot & delivery slot sizing")
+@click.option("--max-slots", type=int, default=8, show_default=True,
+              help="max delivery swing slots (slot = capital / max_slots)")
+@click.option("--max-per-sector", type=int, default=2, show_default=True,
+              help="max delivery swing picks per sector")
+@click.option("--strong-only", is_flag=True,
+              help="exclude Weak intraday option tier; keep Strong options + delivery picks")
+@click.option("--all-approved", is_flag=True,
+              help="include extra approved delivery setups beyond max-slots * PICK limit")
+@click.option("--refresh-weekly", is_flag=True,
+              help="force-refresh weekly NIFTY 500 fundamental shortlist first")
+@click.option("--live-bar", is_flag=True,
+              help="include today's forming 1d candle before 15:30 IST in delivery swing")
+@click.option("--no-swing-options", is_flag=True,
+              help="skip fetching monthly F&O option quotes for delivery picks")
+@click.option("--cached", is_flag=True, help="reuse cached OHLCV bars")
+@click.option("--no-log", is_flag=True, help="do not append option scan rows to scan_log.jsonl")
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
+              help="optional path to write approved-only JSON report")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
+                 all_approved, refresh_weekly, live_bar, no_swing_options,
+                 cached, no_log, out_path, as_json) -> None:
+    """Scan all NSE setups and display ONLY approved stocks with full Entry/Exit details."""
+    import json as _json
+    from .screener.global_scan import run_global_scan
+
+    cfg_intra = _cfg("indian_equities", "intraday", None, ())
+    cfg_deliv = _cfg("indian_equities", "position", None, ())
+    http = _chain_client()
+
+    with console.status("scanning approved NSE stocks (options + Top-500 delivery)..."):
+        report = run_global_scan(
+            cfg_intra, cfg_deliv,
+            http=http,
+            top_fo=top_fo,
+            capital=capital,
+            max_slots=max_slots,
+            max_per_sector=max_per_sector,
+            refresh_weekly=refresh_weekly,
+            include_live_bar=live_bar,
+            with_btst=False,
+            include_swing_options=not no_swing_options,
+            use_cache=cached,
+        )
+
+    if not no_log and report.options_all_weak:
+        append_scan_log(DEFAULT_SCAN_LOG, report.options_all_weak)
+
+    opt_picks = [(r, "STRONG") for r in report.options_strong_approved]
+    if not strong_only:
+        opt_picks.extend((r, "WEAK") for r in report.options_weak_approved)
+
+    del_picks = list(report.delivery_selected)
+    if all_approved and report.delivery_approved:
+        del_picks.extend(report.delivery_approved)
+
+    del_syms = {r.symbol for r in del_picks}
+    fo_ov = [
+        o for o in report.swing_option_overlays
+        if o.fo_eligible and o.option_ltp is not None and o.symbol in del_syms
+    ]
+    overlay_map = {o.symbol: o for o in fo_ov}
+    dm = report.delivery_meta or {}
+
+    payload = {
+        "as_of_ist": report.as_of_ist,
+        "breadth_pct": dm.get("breadth_pct"),
+        "breadth_ok": dm.get("breadth_ok"),
+        "options_approved": [{**r.to_dict(), "tier": tier} for r, tier in opt_picks],
+        "delivery_approved": [r.to_dict() for r in del_picks],
+        "swing_option_overlays": [o.to_dict() for o in fo_ov],
+        "errors": report.errors,
+    }
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(_json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+    if as_json:
+        click.echo(_json.dumps(payload, indent=2, default=str))
+        return
+
+    b_pct = dm.get("breadth_pct")
+    b_lbl = f"{b_pct:.1f}% ({'ON >=45%' if dm.get('breadth_ok') else 'OFF <45%'})" if b_pct is not None else "-"
+    console.print(
+        f"\n[bold cyan]TVLAB APPROVED STOCKS ONLY[/bold cyan] | As-of: {report.as_of_ist} IST | "
+        f"NIFTY 500 Breadth: {b_lbl} | Options={len(opt_picks)} | Delivery={len(del_picks)}"
+    )
+
+    if not opt_picks and not del_picks:
+        console.print("[yellow]No approved stocks passed all filters right now.[/yellow]")
+        if report.errors:
+            console.print(f"[dim]Scan errors ({len(report.errors)}): {report.errors[:3]}[/dim]")
+        return
+
+    if opt_picks:
+        opt_cols = [
+            ("Tier", "center", 0), ("Symbol", "left", -1), ("Action", "center", -1),
+            ("Contract", "left", 0), ("LTP", "right", 0), ("Entry Limit", "right", -1),
+            ("Spot SL", "right", 1), ("Opt SL / TGT", "right", 0),
+            ("Qty", "right", 2), ("Flow (PCR)", "left", 1),
+        ]
+        opt_rows = []
+        for r, tier in opt_picks:
+            sl_px = r.entry_prem_stop if r.entry_prem_stop is not None else r.premium_stop
+            tp_px = r.entry_prem_target if r.entry_prem_target is not None else r.premium_target
+            k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+            opt_rows.append([
+                f"[bold green]{tier}[/bold green]" if tier == "STRONG" else f"[cyan]{tier}[/cyan]",
+                r.symbol if r.setup == "ORB" else f"{r.symbol}({r.setup})",
+                r.action,
+                f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or ''}".strip(),
+                _cell(r.option_ltp),
+                _cell(r.opt_entry_limit),
+                _cell(r.underlying_stop),
+                f"{_cell(sl_px)}/{_cell(tp_px)}",
+                f"{r.recommended_lots}L" if r.recommended_lots else "-",
+                f"{getattr(r, 'wall_flow', None) or '-'} ({_cell(getattr(r, 'oi_pcr', None))})",
+            ])
+        _print_fitted(
+            f"1. Approved Intraday Options ({len(opt_picks)})",
+            opt_cols, opt_rows, hint="pass --json",
+        )
+        _print_option_execution_plans(
+            [r for r, _ in opt_picks],
+            title="Intraday Option Execution Plan (Approved):",
+            tier_map={(r.symbol, r.setup): tier for r, tier in opt_picks},
+        )
+
+    if del_picks:
+        del_cols = [
+            ("Pick", "left", -1), ("Setup", "left", 1), ("Sector", "left", 2),
+            ("RS%", "right", 0), ("Close", "right", -1), ("NextOpen <=", "right", 0),
+            ("Stop Loss", "right", 0), ("Target 2.5R", "right", 0),
+            ("Hold", "right", 2), ("Qty (Slot INR)", "right", 2),
+        ]
+        del_rows = [
+            [
+                f"* {r.symbol}" if r.portfolio_selected else r.symbol,
+                r.setup, r.sector[:18], f"{r.rs_pct:.0f}%" if r.rs_pct is not None else "-",
+                f"{r.close:,.2f}", f"{r.entry_max_open:,.2f}",
+                f"{r.stop_price:,.2f} (-{r.stop_pct:.1f}%)",
+                f"{r.target_price:,.2f} (+{r.target_pct:.1f}%)",
+                f"{r.max_hold_days}d",
+                f"{r.recommended_shares} ({r.slot_notional_inr:,.0f})",
+            ]
+            for r in del_picks
+        ]
+        _print_fitted(
+            f"2. Approved 1W-1M Delivery Swings (Bar: {dm.get('as_of_date') or '-'}, {len(del_picks)} picks)",
+            del_cols, del_rows, hint="pass --json",
+        )
+        _print_delivery_execution_plans(
+            del_picks,
+            title="Delivery Swing Execution Plan (Approved):",
+            overlay_map=overlay_map,
+        )
 
 
 def main() -> None:

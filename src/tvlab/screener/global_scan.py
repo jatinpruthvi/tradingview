@@ -1,0 +1,455 @@
+"""Unified global scan combining all live tvlab NSE scanners in one pass.
+
+Pulls shared market data once and emits one structured report covering:
+1. Index Option-Chain Positioning (``NIFTY``, ``BANKNIFTY``: COA, EOR/EOS, PCR, ΔOI)
+2. Intraday Option Buying (``ORB`` + ``NIFTY DONCHIAN``) in both **Strong** and **Weak** modes + Short-Covering watch
+3. Top-500 ``1W-1M`` Equity Delivery COMBO (Weekly NIFTY 500 fundamentals + ``DONCHIAN_20`` / ``SMC_SWEEP``)
+4. Swing-to-Options F&O Overlay (monthly 0.65-delta CE quotes for delivery ``* PICK`` stocks that have F&O chains)
+5. Optional ``+1%..+8%`` BTST Futures Watch (informational; futures ~8.2 bp vs cash ~31 bp)
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..config import AppConfig
+from ..data.fundamentals import FundamentalSnapshot
+from ..data.nse import IST
+from ..data.option_chain import (
+    ChainHttp,
+    chain_record,
+    contract_expiries,
+    ltp_features,
+    pick_expiry,
+    snapshot_ltp,
+)
+from ..data.store import DataStore
+from .delivery_swing import (
+    DEFAULT_WEEKLY_WATCHLIST,
+    DeliveryScanConfig,
+    DeliverySwingCandidate,
+    DeliveryWatchlistConfig,
+    scan_delivery_swing,
+)
+from .options_scan import (
+    OptionFilterConfig,
+    OptionScanCandidate,
+    _derive_wall_flow,
+    pick_option_contract,
+    scan_live_options,
+    select_active_fo_symbols,
+)
+
+log = logging.getLogger(__name__)
+
+
+class _CachedChainHttp:
+    """Thread-safe in-memory wrapper over ``ChainHttp`` so one global run never fetches a chain twice."""
+
+    def __init__(self, inner: ChainHttp) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._cache: Dict[str, Any] = {}
+
+    def get_json(self, url: str, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            if url in self._cache:
+                return self._cache[url]
+        val = self._inner.get_json(url, *args, **kwargs)
+        with self._lock:
+            self._cache[url] = val
+        return val
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+@dataclass(frozen=True)
+class SwingOptionOverlay:
+    """Monthly F&O option quote attached to a 1W-1M delivery ``* PICK`` when available."""
+
+    symbol: str
+    setup: str
+    spot: float
+    fo_eligible: bool
+    expiry: Optional[str] = None
+    dte: Optional[int] = None
+    strike: Optional[float] = None
+    option_ltp: Optional[float] = None
+    spread_pct: Optional[float] = None
+    option_volume: int = 0
+    option_oi: int = 0
+    delta: Optional[float] = None
+    atm_iv: Optional[float] = None
+    rv20: Optional[float] = None
+    iv_rv_ratio: Optional[float] = None
+    oi_pcr: Optional[float] = None
+    vol_pcr: Optional[float] = None
+    wall_flow: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class GlobalScanReport:
+    """Consolidated snapshot across all tvlab NSE option & equity scanners."""
+
+    as_of_ist: str
+    index_ltp: List[Dict[str, Any]] = field(default_factory=list)
+    options_strong_approved: List[OptionScanCandidate] = field(default_factory=list)
+    options_weak_approved: List[OptionScanCandidate] = field(default_factory=list)
+    options_short_covering: List[OptionScanCandidate] = field(default_factory=list)
+    options_near_misses: List[OptionScanCandidate] = field(default_factory=list)
+    options_all_weak: List[OptionScanCandidate] = field(default_factory=list)
+    delivery_selected: List[DeliverySwingCandidate] = field(default_factory=list)
+    delivery_approved: List[DeliverySwingCandidate] = field(default_factory=list)
+    delivery_vetoed: List[DeliverySwingCandidate] = field(default_factory=list)
+    delivery_meta: Dict[str, Any] = field(default_factory=dict)
+    swing_option_overlays: List[SwingOptionOverlay] = field(default_factory=list)
+    btst_watch: List[Dict[str, Any]] = field(default_factory=list)
+    errors: Dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "as_of_ist": self.as_of_ist,
+            "index_ltp": self.index_ltp,
+            "options": {
+                "strong_approved": [c.to_dict() for c in self.options_strong_approved],
+                "weak_approved": [c.to_dict() for c in self.options_weak_approved],
+                "short_covering": [c.to_dict() for c in self.options_short_covering],
+                "near_misses": [c.to_dict() for c in self.options_near_misses],
+                "total_evaluated": len(self.options_all_weak),
+            },
+            "delivery": {
+                "meta": self.delivery_meta,
+                "selected": [c.to_dict() for c in self.delivery_selected],
+                "approved": [c.to_dict() for c in self.delivery_approved],
+                "vetoed_count": len(self.delivery_vetoed),
+            },
+            "swing_option_overlays": [s.to_dict() for s in self.swing_option_overlays],
+            "btst_watch": self.btst_watch,
+            "errors": self.errors,
+        }
+
+
+def _build_swing_option_overlays(
+    picks: Sequence[DeliverySwingCandidate],
+    *,
+    store: DataStore,
+    http: ChainHttp,
+    as_of_date: date,
+    use_cache: bool,
+) -> List[SwingOptionOverlay]:
+    """Attach monthly (14+ DTE) 0.65-delta CE chains for delivery ``* PICK`` stocks."""
+    if not picks:
+        return []
+    out: List[SwingOptionOverlay] = []
+    start_str = (as_of_date - timedelta(days=90)).isoformat()
+
+    for c in picks:
+        sym = c.symbol
+        try:
+            exps = contract_expiries(http, sym)
+            expiry, dte = pick_expiry(exps or [], today=as_of_date, min_dte=14)
+            if not expiry:
+                out.append(SwingOptionOverlay(symbol=sym, setup=c.setup, spot=c.close, fo_eligible=False))
+                continue
+            rec = chain_record(http, sym, expiry)
+            if not rec or not (rec.get("data") or []):
+                out.append(SwingOptionOverlay(symbol=sym, setup=c.setup, spot=c.close, fo_eligible=False))
+                continue
+
+            rv20_pct: Optional[float] = None
+            try:
+                df1d = store.ohlcv(f"{sym}.NS", "1d", start=start_str, use_cache=True, source="yahoo_chart")
+                if len(df1d) >= 22:
+                    rets = np.log(df1d["close"] / df1d["close"].shift(1)).dropna()
+                    rv20_pct = round(float(rets.iloc[-20:].std() * np.sqrt(252.0) * 100.0), 2)
+            except Exception:  # noqa: BLE001
+                rv20_pct = None
+
+            rv_frac = (rv20_pct / 100.0) if (rv20_pct and rv20_pct > 0) else 0.30
+            opt = pick_option_contract(
+                rec, c.close, dte or 20, rv_frac, 1,
+                target_delta=0.65, symbol=sym,
+                prefer_liquid=True, min_volume=500, min_oi=500, max_spread_pct=1.5,
+            )
+            ltp = ltp_features(rec) or {}
+            if not opt:
+                out.append(SwingOptionOverlay(symbol=sym, setup=c.setup, spot=c.close, fo_eligible=True, expiry=expiry, dte=dte))
+                continue
+            atm_iv = opt.get("atm_iv")
+            iv_rv = round(float(atm_iv) / rv20_pct, 2) if (atm_iv and rv20_pct and rv20_pct > 0) else None
+            out.append(SwingOptionOverlay(
+                symbol=sym,
+                setup=c.setup,
+                spot=c.close,
+                fo_eligible=True,
+                expiry=expiry,
+                dte=dte,
+                strike=opt.get("strike"),
+                option_ltp=opt.get("ltp"),
+                spread_pct=opt.get("spread_pct"),
+                option_volume=int(opt.get("volume") or 0),
+                option_oi=int(opt.get("oi") or 0),
+                delta=opt.get("delta"),
+                atm_iv=atm_iv,
+                rv20=rv20_pct,
+                iv_rv_ratio=iv_rv,
+                oi_pcr=ltp.get("oi_pcr"),
+                vol_pcr=ltp.get("vol_pcr"),
+                wall_flow=_derive_wall_flow(1, ltp),
+            ))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("%s swing-option overlay skipped (%s)", sym, exc)
+            out.append(SwingOptionOverlay(symbol=sym, setup=c.setup, spot=c.close, fo_eligible=False))
+    return out
+
+
+def _btst_watch_from_quotes(
+    fo_symbols: Sequence[str],
+    feed: Any,
+    *,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """The same +1%..+8% watch, priced from live Fyers quotes.
+
+    Inside 15:15-15:25 the cached NSE bars are yesterday's print, so the watch
+    built from them reports a day-old move and cannot sit in the entry window it
+    is written for. The quote feed carries today's last price and yesterday's
+    official close, which is exactly the two prices the rule compares.
+
+    ``now`` is the scan clock, not ``Quote.ts``: the quote's ``tt`` is the
+    session's date (measured: 00:00 UTC on every entry), so it says nothing
+    about when the last price was hit and must not be printed as one.
+    """
+    names = [str(s) for s in fo_symbols if str(s).upper() != "NIFTY"]
+    if not names:
+        return []
+    stamp = (now or datetime.now(IST)).astimezone(IST).strftime("%H:%M")
+    rows: List[Dict[str, Any]] = []
+    for q in feed.quotes(names).values():
+        prev = float(q.prev_close or 0.0)
+        last = float(q.ltp or 0.0)
+        if prev <= 0 or last <= 0:
+            continue
+        chg = (last / prev - 1.0) * 100.0
+        if not (1.0 <= chg <= 8.0):
+            continue
+        rows.append({
+            "symbol": q.short_name,
+            "prev_close": round(prev, 2),
+            "current": round(last, 2),
+            "chg_pct": round(chg, 2),
+            "as_of_ist": stamp,
+        })
+    return sorted(rows, key=lambda r: -r["chg_pct"])
+
+
+def _compute_btst_watch(
+    fo_symbols: Sequence[str],
+    *,
+    store: DataStore,
+    as_of_date: date,
+    quote_feed: Optional[Any] = None,
+    now_ist: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Return Top-40 F&O stocks currently up +1%..+8% vs yesterday's close (informational).
+
+    ``quote_feed`` is the live Fyers feed, used when the caller has one: on the
+    15:15-15:25 window it is the only source carrying today's print. Without
+    it (or if it fails) the watch falls back to the cached NSE bars, which say
+    so through their timestamps rather than silently looking current.
+    """
+    if quote_feed is not None:
+        try:
+            return _btst_watch_from_quotes(fo_symbols, quote_feed, now=now_ist)
+        except Exception as exc:  # noqa: BLE001 - the watch is informational
+            log.warning("BTST watch: live quotes failed (%s); using cached bars", exc)
+    rows: List[Dict[str, Any]] = []
+    for sym in fo_symbols:
+        if sym == "NIFTY":
+            continue
+        try:
+            df5 = store.ohlcv(f"{sym}.NS", "5m", use_cache=True, source="nse")
+            df1d = store.ohlcv(f"{sym}.NS", "1d", use_cache=True, source="nse")
+            if df5.empty or df1d.empty:
+                continue
+            idx = df5.index.tz_convert(IST) if df5.index.tz is not None else df5.index
+            latest_day = idx.normalize().max()
+            cur = float(df5[idx.normalize() == latest_day]["close"].iloc[-1])
+            d_idx = df1d.index.tz_convert(IST) if df1d.index.tz is not None else df1d.index
+            prior = df1d[d_idx.normalize() < latest_day]
+            if prior.empty:
+                continue
+            prev_c = float(prior["close"].iloc[-1])
+            if prev_c <= 0:
+                continue
+            chg = (cur / prev_c - 1.0) * 100.0
+            if 1.0 <= chg <= 8.0:
+                rows.append({
+                    "symbol": sym,
+                    "prev_close": round(prev_c, 2),
+                    "current": round(cur, 2),
+                    "chg_pct": round(chg, 2),
+                    "as_of_ist": idx[-1].strftime("%H:%M"),
+                })
+        except Exception:  # noqa: BLE001
+            continue
+    return sorted(rows, key=lambda r: -r["chg_pct"])
+
+
+def run_global_scan(
+    cfg_intraday: AppConfig,
+    cfg_delivery: AppConfig,
+    *,
+    store: Optional[DataStore] = None,
+    http: Optional[ChainHttp] = None,
+    top_fo: int = 40,
+    delivery_symbols: Optional[Sequence[str]] = None,
+    option_symbols: Optional[Sequence[str]] = None,
+    capital: float = 100_000.0,
+    max_slots: int = 8,
+    max_per_sector: int = 2,
+    refresh_weekly: bool = False,
+    include_live_bar: bool = False,
+    with_btst: bool = False,
+    include_swing_options: bool = True,
+    use_cache: bool = False,
+    watchlist_path: Path = DEFAULT_WEEKLY_WATCHLIST,
+    nse_source: Any = None,
+    quote_feed: Optional[Any] = None,
+    fundamentals_fetcher: Optional[Callable[..., Dict[str, FundamentalSnapshot]]] = None,
+    now_ist: Optional[datetime] = None,
+) -> GlobalScanReport:
+    """Execute all live tvlab scanners once and return a unified :class:`GlobalScanReport`."""
+    now = now_ist or datetime.now(IST)
+    today = now.date()
+    st = store or DataStore(cfg_intraday)
+    raw_http = http or ChainHttp()
+    cached_http: Any = _CachedChainHttp(raw_http)
+    errors: Dict[str, str] = {}
+
+    # 1. Index Option-Chain Positioning (NIFTY & BANKNIFTY)
+    index_ltp: List[Dict[str, Any]] = []
+    nifty_writer_bias: Optional[int] = None
+    for idx_sym in ("NIFTY", "BANKNIFTY"):
+        try:
+            row = snapshot_ltp(cached_http, idx_sym, today=today, min_dte=0)
+            bias_val = row.get("net_writer_bias")
+            if isinstance(bias_val, (int, float)):
+                b_int = int(bias_val)
+                row["writer_bias_note"] = (
+                    "SUPPORTS CE / CAPS PE" if b_int > 0 else ("CAPS CE / FAVORS PE" if b_int < 0 else "NEUTRAL")
+                )
+                if idx_sym == "NIFTY":
+                    nifty_writer_bias = b_int
+            else:
+                row["writer_bias_note"] = "NEUTRAL"
+            index_ltp.append(row)
+        except Exception as exc:  # noqa: BLE001
+            errors[f"index_ltp:{idx_sym}"] = f"{type(exc).__name__}: {exc}"
+
+    # 2. Intraday Options Scan (Strong + Weak) sharing cached bars & chains
+    opt_syms = (
+        [str(s).replace(".NS", "").upper() for s in option_symbols]
+        if option_symbols
+        else (select_active_fo_symbols(cfg_intraday, top_n=top_fo, store=st, nse_source=nse_source) if not use_cache else None)
+    )
+    strong_rows: List[OptionScanCandidate] = []
+    weak_rows: List[OptionScanCandidate] = []
+    try:
+        strong_rows, err_s = scan_live_options(
+            cfg_intraday, opt_syms, store=st, http=cached_http,
+            rules=OptionFilterConfig(capital=capital),
+            use_cache=use_cache, signal_engine="both", top_fo=0 if opt_syms else top_fo,
+            nse_source=nse_source, index_net_writer_bias=nifty_writer_bias,
+        )
+        for k, v in err_s.items():
+            errors[f"options:{k}"] = v
+    except Exception as exc:  # noqa: BLE001
+        errors["options_strong"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        # Reuse warm DataStore & cached ChainHttp from Pass 1 so Pass 2 is near-instant
+        weak_rows, _ = scan_live_options(
+            cfg_intraday, opt_syms, store=st, http=cached_http,
+            rules=OptionFilterConfig.weak(capital=capital),
+            use_cache=True if not use_cache and strong_rows else use_cache,
+            signal_engine="both", top_fo=0 if opt_syms else top_fo,
+            nse_source=nse_source, index_net_writer_bias=nifty_writer_bias,
+        )
+    except Exception as exc:  # noqa: BLE001
+        errors["options_weak"] = f"{type(exc).__name__}: {exc}"
+
+    strong_approved = [r for r in strong_rows if r.approved]
+    strong_keys = {(r.symbol, r.setup) for r in strong_approved}
+    weak_approved = [r for r in weak_rows if r.approved and (r.symbol, r.setup) not in strong_keys]
+    short_covering = [
+        r for r in weak_rows
+        if r.wall_flow in ("CALL_SHORT_COVERING", "PUT_SHORT_COVERING") and r.option_ltp is not None
+    ]
+    near_misses = [
+        r for r in weak_rows
+        if (not r.approved) and r.option_ltp is not None and len(r.vetoes) <= 3
+    ]
+
+    # 3. Top-500 1W-1M Delivery Swing COMBO Scan
+    deliv_selected: List[DeliverySwingCandidate] = []
+    deliv_approved: List[DeliverySwingCandidate] = []
+    deliv_vetoed: List[DeliverySwingCandidate] = []
+    deliv_meta: Dict[str, Any] = {}
+    try:
+        scfg = DeliveryScanConfig(capital=capital, max_slots=max_slots, max_per_sector=max_per_sector)
+        deliv_rows, deliv_meta = scan_delivery_swing(
+            cfg_delivery, delivery_symbols, store=st, use_cache=use_cache,
+            watchlist_path=watchlist_path, refresh_weekly=refresh_weekly,
+            watchlist_cfg=DeliveryWatchlistConfig(), scan_cfg=scfg,
+            nse_source=nse_source, fundamentals_fetcher=fundamentals_fetcher,
+            now_ist=now, include_live_bar=include_live_bar,
+        )
+        deliv_selected = [r for r in deliv_rows if r.portfolio_selected]
+        deliv_approved = [r for r in deliv_rows if r.approved and not r.portfolio_selected]
+        deliv_vetoed = [r for r in deliv_rows if not r.approved]
+        for k, v in (deliv_meta.get("errors") or {}).items():
+            errors[f"delivery:{k}"] = v
+    except Exception as exc:  # noqa: BLE001
+        errors["delivery"] = f"{type(exc).__name__}: {exc}"
+
+    # 4. Swing-to-Options F&O Overlay on Delivery * PICKs
+    overlays: List[SwingOptionOverlay] = []
+    if include_swing_options and deliv_selected:
+        overlays = _build_swing_option_overlays(
+            deliv_selected, store=st, http=cached_http, as_of_date=today, use_cache=use_cache,
+        )
+
+    # 5. Optional BTST Futures Watch (+1%..+8% intraday)
+    btst_watch: List[Dict[str, Any]] = []
+    if with_btst and opt_syms:
+        btst_watch = _compute_btst_watch(opt_syms, store=st, as_of_date=today,
+                                        quote_feed=quote_feed, now_ist=now)
+
+    return GlobalScanReport(
+        as_of_ist=now.strftime("%Y-%m-%d %H:%M"),
+        index_ltp=index_ltp,
+        options_strong_approved=strong_approved,
+        options_weak_approved=weak_approved,
+        options_short_covering=short_covering,
+        options_near_misses=near_misses,
+        options_all_weak=weak_rows,
+        delivery_selected=deliv_selected,
+        delivery_approved=deliv_approved,
+        delivery_vetoed=deliv_vetoed,
+        delivery_meta=deliv_meta,
+        swing_option_overlays=overlays,
+        btst_watch=btst_watch,
+        errors=errors,
+    )
