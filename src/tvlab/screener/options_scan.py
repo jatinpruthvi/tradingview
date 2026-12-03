@@ -78,6 +78,7 @@ class OptionFilterConfig:
 
     min_range_pct: float = 0.005
     max_entry_tod: str = "11:30"
+    max_scan_tod: Optional[str] = "14:15"
     #: 0.75 is the value the `limit_entry_no_chase` variant measured. 0.50 was
     #: never measured and vetoed breakouts the study kept - see
     #: docs/SIGNAL_QUALITY_PLAN.md item 1.
@@ -96,6 +97,10 @@ class OptionFilterConfig:
     min_option_volume: int = 3_000
     min_option_oi: int = 2_000
     max_spread_pct: float = 0.60
+    stock_min_option_volume: Optional[int] = None
+    stock_min_option_oi: Optional[int] = None
+    stock_max_spread_pct: Optional[float] = None
+    prefer_liquid_strike: bool = False
     max_iv_rv_ratio: float = 1.05
     min_rv20_pct: Optional[float] = 11.0
     max_rv20_pct_index: Optional[float] = 22.0
@@ -111,11 +116,45 @@ class OptionFilterConfig:
     tick_size: float = 0.05
     max_cost_pct_of_prem: float = 3.0
     losing_time_stop_fraction: float = 0.0
+    block_opposing_wall_flow: bool = False
+    block_counter_index_tape: bool = False
     capital: float = 100_000.0
     risk_per_trade: float = 0.02
     max_premium_pct: float = 0.15
     charges: ChargesConfig = field(default_factory=ChargesConfig)
     include_delivery: bool = True
+
+    def effective_liquidity_floors(self, is_index: bool) -> Tuple[int, int, float]:
+        """Return ``(min_volume, min_oi, max_spread_pct)`` for index vs stock contracts."""
+        if is_index:
+            return self.min_option_volume, self.min_option_oi, self.max_spread_pct
+        return (
+            self.stock_min_option_volume if self.stock_min_option_volume is not None else self.min_option_volume,
+            self.stock_min_option_oi if self.stock_min_option_oi is not None else self.min_option_oi,
+            self.stock_max_spread_pct if self.stock_max_spread_pct is not None else self.max_spread_pct,
+        )
+
+    @classmethod
+    def weak(cls, **overrides: Any) -> "OptionFilterConfig":
+        """Opt-in relaxed live liquidity/strike preset for monthly stock options.
+
+        Keeps all measured ORB entry/stop/HTF/IV rules untouched while calibrating
+        option-chain volume, OI, spread, and 0.45-0.70 delta strike selection for
+        27+ DTE monthly equity options (and early-morning 14-DTE index flows).
+        """
+        params: Dict[str, Any] = {
+            "min_option_volume": 1_000,
+            "min_option_oi": 2_000,
+            "max_spread_pct": 0.80,
+            "stock_min_option_volume": 750,
+            "stock_min_option_oi": 750,
+            "stock_max_spread_pct": 1.25,
+            "prefer_liquid_strike": True,
+            "block_opposing_wall_flow": True,
+            "block_counter_index_tape": True,
+        }
+        params.update(overrides)
+        return cls(**params)
 
 
 @dataclass(frozen=True)
@@ -136,6 +175,7 @@ class OptionScanCandidate:
     stopped: bool = False
     htf_trend: int = 0
     index_htf_trend: int = 0
+    index_intraday_side: int = 0
     expiry: Optional[str] = None
     dte: Optional[int] = None
     strike: Optional[float] = None
@@ -156,6 +196,13 @@ class OptionScanCandidate:
     res_strike: Optional[float] = None
     res_state: Optional[str] = None
     coa_regime: Optional[str] = None
+    oi_pcr: Optional[float] = None
+    vol_pcr: Optional[float] = None
+    ce_oi_chg: Optional[int] = None
+    pe_oi_chg: Optional[int] = None
+    net_writer_bias: Optional[int] = None
+    index_net_writer_bias: Optional[int] = None
+    wall_flow: Optional[str] = None
     eos: Optional[float] = None
     eor: Optional[float] = None
     strong_wall_dist_pct: Optional[float] = None
@@ -193,9 +240,57 @@ class OptionScanCandidate:
         return d
 
 
+def _derive_wall_flow(side: int, ltp: Mapping[str, Any]) -> Optional[str]:
+    """Classify advisory option-chain writer flow / short-covering for ``side``."""
+    if side == 0 or not ltp:
+        return None
+    ce_chg = ltp.get("ce_oi_chg")
+    pe_chg = ltp.get("pe_oi_chg")
+    res_chg = ltp.get("res_oi_chg")
+    sup_chg = ltp.get("sup_oi_chg")
+    if ce_chg is None and pe_chg is None and res_chg is None and sup_chg is None:
+        return None
+    ce_c = int(ce_chg or 0)
+    pe_c = int(pe_chg or 0)
+    if side > 0:
+        if res_chg is not None and int(res_chg) < 0:
+            return "CALL_SHORT_COVERING" if (pe_c >= 0 or pe_c > ce_c) else "CALL_UNWINDING"
+        if pe_c > 0 and pe_c > ce_c:
+            return "PUT_SUPPORT_BUILD"
+        if (res_chg is not None and int(res_chg) > 0) and ce_c > max(0, pe_c):
+            return "CALL_WRITING_CAP"
+        return "NEUTRAL"
+    if sup_chg is not None and int(sup_chg) < 0:
+        return "PUT_SHORT_COVERING" if (ce_c >= 0 or ce_c > pe_c) else "PUT_UNWINDING"
+    if ce_c > 0 and ce_c > pe_c:
+        return "CALL_RESISTANCE_BUILD"
+    if (sup_chg is not None and int(sup_chg) > 0) and pe_c > max(0, ce_c):
+        return "PUT_WRITING_FLOOR"
+    return "NEUTRAL"
+
+
 def _round_tick(price: float, tick: float = 0.05) -> float:
     t = max(float(tick), 1e-4)
     return round(max(t, round(float(price) / t) * t), 2)
+
+
+def _extract_hhmm(as_of_ist: Optional[str]) -> Optional[str]:
+    """Parse ``HH:MM`` from either ``'15:02'`` or ``'2026-12-02 15:02'``."""
+    s = str(as_of_ist or "").strip()
+    if not s:
+        return None
+    token = s.split()[-1]
+    parts = token.split(":")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return f"{int(parts[0]):02d}:{int(parts[1]):02d}"
+    return None
+
+
+def _is_after_tod(as_of_ist: Optional[str], max_tod: Optional[str]) -> bool:
+    """True when ``as_of_ist`` parses to a clock time strictly later than ``max_tod``."""
+    hhmm = _extract_hhmm(as_of_ist)
+    cutoff = _extract_hhmm(max_tod)
+    return bool(hhmm and cutoff and hhmm > cutoff)
 
 
 def _compute_entry_exit_plan(
@@ -351,6 +446,11 @@ def pick_option_contract(
     rate: float = 0.065,
     symbol: str = "",
     lot_map: Optional[Mapping[str, int]] = None,
+    prefer_liquid: bool = False,
+    min_volume: int = 0,
+    min_oi: int = 0,
+    max_spread_pct: float = 100.0,
+    delta_band: Tuple[float, float] = (0.45, 0.70),
 ) -> Optional[Dict[str, Any]]:
     """Select the listed CE/PE strike closest to ``target_delta`` from a chain."""
     rows = record.get("data") or []
@@ -376,15 +476,34 @@ def pick_option_contract(
     for r in rows:
         k = float(r.get("strikePrice") or 0)
         leg = r.get(leg_key) or {}
-        ltp, _, _ = _quote_prices(leg)
+        ltp, bid_c, ask_c = _quote_prices(leg)
         oi = int(leg.get("openInterest") or 0)
         vol_t = int(leg.get("totalTradedVolume") or 0)
         if k > 0 and ltp > 0:
-            candidates.append((abs(k - ideal_k), k, leg, ltp, oi, vol_t))
+            spr_c = ((ask_c - bid_c) / ltp * 100.0) if (bid_c > 0 and ask_c > bid_c) else None
+            d_c = abs(bs_delta(spot, k, t_yrs, vol, side, rate=rate))
+            candidates.append((abs(k - ideal_k), k, leg, ltp, oi, vol_t, spr_c, d_c))
     if not candidates:
         return None
 
-    _, strike, leg, ltp, oi, vol_t = min(candidates, key=lambda x: x[0])
+    if not prefer_liquid:
+        _, strike, leg, ltp, oi, vol_t, _, _ = min(candidates, key=lambda x: x[0])
+    else:
+        lo_d, hi_d = delta_band
+        in_band = [c for c in candidates if lo_d <= c[7] <= hi_d] or candidates
+
+        def _liq_rank(c: Tuple[Any, ...]) -> Tuple[Any, ...]:
+            _, k_c, _, _, oi_c, vol_c, spr_c, d_c = c
+            ok = (
+                vol_c >= min_volume
+                and oi_c >= min_oi
+                and (spr_c is None or spr_c <= max_spread_pct)
+            )
+            if ok:
+                return (0, round(abs(d_c - target_delta), 3), spr_c if spr_c is not None else 99.9, -vol_c, k_c)
+            return (1, spr_c if spr_c is not None else 99.9, -min(vol_c, 50_000), -min(oi_c, 50_000), abs(d_c - target_delta), k_c)
+
+        _, strike, leg, ltp, oi, vol_t, _, _ = min(in_band, key=_liq_rank)
     iv_leg, leg_src = leg_iv(leg, spot=spot, strike=strike, dte=max(int(dte), 1), side=side, rate=rate)
     if iv_leg is None:
         iv_leg = atm_iv_pct or (rv20_frac * 100.0)
@@ -447,6 +566,8 @@ def evaluate_option_candidate(
     feed_health: Optional[str] = None,
     setup: str = "ORB",
     chain_skipped: bool = False,
+    index_net_writer_bias: Optional[int] = None,
+    index_intraday_side: int = 0,
 ) -> OptionScanCandidate:
     """Apply all live-execution rules to one candidate and score it."""
     cfg = rules or OptionFilterConfig()
@@ -460,6 +581,10 @@ def evaluate_option_candidate(
         vetoes.append("no_orb_signal" if setup == "ORB" else f"no_{setup.lower()}_signal")
     elif stopped:
         vetoes.append("orb_stopped" if setup == "ORB" else f"{setup.lower()}_stopped")
+
+    as_of_hhmm = _extract_hhmm(as_of_ist)
+    if side != 0 and cfg.max_scan_tod and as_of_hhmm and _is_after_tod(as_of_hhmm, cfg.max_scan_tod):
+        vetoes.append(f"late_session_cutoff({as_of_hhmm}>{cfg.max_scan_tod})")
 
     # Rule 5b: Causal volatility regime gate
     if side != 0 and np.isfinite(rv20_pct):
@@ -492,8 +617,23 @@ def evaluate_option_candidate(
     ):
         vetoes.append(f"high_prev_delivery({prev_delivery_pct:.1f}%>{cfg.max_prev_delivery_pct:.1f}%)")
 
-    # Rule 2: LTP STRONG wall proximity veto
+    # Rule 2: LTP STRONG wall proximity veto (only when the wall lies ahead of spot)
     ltp = ltp or {}
+    wall_flow = _derive_wall_flow(side, ltp)
+    if side != 0 and cfg.block_opposing_wall_flow:
+        if side > 0 and wall_flow == "CALL_WRITING_CAP":
+            vetoes.append("opposing_wall_flow(CALL_WRITING_CAP)")
+        elif side < 0 and wall_flow == "PUT_WRITING_FLOOR":
+            vetoes.append("opposing_wall_flow(PUT_WRITING_FLOOR)")
+
+    if side != 0 and cfg.block_counter_index_tape and not is_index:
+        if index_intraday_side != 0 and index_intraday_side != side:
+            vetoes.append(f"counter_index_intraday(idx={index_intraday_side:+d})")
+        if index_net_writer_bias is not None and (
+            (side > 0 and index_net_writer_bias < 0) or (side < 0 and index_net_writer_bias > 0)
+        ):
+            vetoes.append(f"counter_index_writer_bias({index_net_writer_bias:+d})")
+
     sup_k = ltp.get("sup_strike")
     sup_st = ltp.get("sup_state")
     res_k = ltp.get("res_strike")
@@ -501,11 +641,11 @@ def evaluate_option_candidate(
     strong_dist: Optional[float] = None
     if side > 0 and res_k and res_st == "STRONG" and spot > 0:
         strong_dist = round((float(res_k) - spot) / spot * 100.0, 2)
-        if strong_dist < cfg.min_strong_wall_dist_pct:
+        if 0.0 <= strong_dist < cfg.min_strong_wall_dist_pct:
             vetoes.append(f"strong_call_wall_near({strong_dist:.2f}%<{cfg.min_strong_wall_dist_pct:.1f}%)")
     elif side < 0 and sup_k and sup_st == "STRONG" and spot > 0:
         strong_dist = round((spot - float(sup_k)) / spot * 100.0, 2)
-        if strong_dist < cfg.min_strong_wall_dist_pct:
+        if 0.0 <= strong_dist < cfg.min_strong_wall_dist_pct:
             vetoes.append(f"strong_put_wall_near({strong_dist:.2f}%<{cfg.min_strong_wall_dist_pct:.1f}%)")
 
     # Rule 4 & 5: Option liquidity, spread, top-book depth, stop viability, cost, & IV/RV20
@@ -524,6 +664,7 @@ def evaluate_option_candidate(
     if top_book_lots is None and lot_size and lot_size > 0 and bid_qty > 0 and ask_qty > 0:
         top_book_lots = round(min(bid_qty / lot_size, ask_qty / lot_size), 2)
     iv_rv = round(float(atm_iv) / rv20_pct, 2) if (atm_iv and rv20_pct > 0) else None
+    eff_min_vol, eff_min_oi, eff_max_spread = cfg.effective_liquidity_floors(is_index)
 
     viable_stop_pts: Optional[float] = None
     est_rt_cost_inr: Optional[float] = None
@@ -534,12 +675,12 @@ def evaluate_option_candidate(
         if side != 0 and not (chain_skipped and vetoes):
             vetoes.append("no_option_quote")
     else:
-        if opt_vol < cfg.min_option_volume:
-            vetoes.append(f"low_option_volume({opt_vol}<{cfg.min_option_volume})")
-        if opt_oi < cfg.min_option_oi:
-            vetoes.append(f"low_option_oi({opt_oi}<{cfg.min_option_oi})")
-        if spread is not None and float(spread) > cfg.max_spread_pct:
-            vetoes.append(f"wide_option_spread({spread:.2f}%>{cfg.max_spread_pct:.2f}%)")
+        if opt_vol < eff_min_vol:
+            vetoes.append(f"low_option_volume({opt_vol}<{eff_min_vol})")
+        if opt_oi < eff_min_oi:
+            vetoes.append(f"low_option_oi({opt_oi}<{eff_min_oi})")
+        if spread is not None and float(spread) > eff_max_spread:
+            vetoes.append(f"wide_option_spread({spread:.2f}%>{eff_max_spread:.2f}%)")
         if iv_rv is not None and iv_rv > cfg.max_iv_rv_ratio:
             vetoes.append(f"iv_too_rich(iv_rv={iv_rv:.2f}>{cfg.max_iv_rv_ratio:.2f})")
 
@@ -622,6 +763,7 @@ def evaluate_option_candidate(
         stopped=stopped,
         htf_trend=htf_trend,
         index_htf_trend=index_htf_trend,
+        index_intraday_side=index_intraday_side,
         expiry=expiry,
         dte=dte,
         strike=opt.get("strike"),
@@ -642,6 +784,13 @@ def evaluate_option_candidate(
         res_strike=res_k,
         res_state=res_st,
         coa_regime=ltp.get("coa_regime"),
+        oi_pcr=ltp.get("oi_pcr"),
+        vol_pcr=ltp.get("vol_pcr"),
+        ce_oi_chg=ltp.get("ce_oi_chg"),
+        pe_oi_chg=ltp.get("pe_oi_chg"),
+        net_writer_bias=ltp.get("net_writer_bias"),
+        index_net_writer_bias=index_net_writer_bias,
+        wall_flow=wall_flow,
         eos=ltp.get("eos"),
         eor=ltp.get("eor"),
         strong_wall_dist_pct=strong_dist,
@@ -930,6 +1079,8 @@ def scan_live_options(
     top_fo: int = 0,
     nse_source: Any = None,
     max_workers: int = 6,
+    index_net_writer_bias: Optional[int] = None,
+    index_intraday_side: Optional[int] = None,
 ) -> Tuple[List[OptionScanCandidate], Dict[str, str]]:
     """Run the 2-stage ORB/Donchian + Option-Chain screener across NSE/index symbols."""
     rules = rules or OptionFilterConfig()
@@ -962,13 +1113,23 @@ def scan_live_options(
     strat_orb = get("orb")(strat_params)
     strat_don = get("donchian_breakout")() if engine in ("donchian", "both") else None
 
-    # Index daily HTF context (^NSEI)
+    # Index daily HTF + intraday OR tape context (^NSEI)
     idx_htf = 0
+    idx_intraday_side = int(index_intraday_side) if index_intraday_side is not None else 0
     try:
         idx_src = source or "yahoo_chart"
         idx_5m = store.ohlcv("^NSEI", "5m", use_cache=use_cache, source=idx_src)
         idx_1d = store.ohlcv("^NSEI", "1d", use_cache=use_cache, source=idx_src)
         idx_htf = int(trend_filter(idx_5m, idx_1d, 50, 14, 18.0, mode="ema_slope", slope_lookback=5).iloc[-1])
+        if index_intraday_side is None and not idx_5m.empty:
+            i_ist = idx_5m.index.tz_convert(IST) if idx_5m.index.tz is not None else idx_5m.index
+            i_day = i_ist.normalize().max()
+            i_today = idx_5m[i_ist.normalize() == i_day]
+            if len(i_today) >= 4:
+                i_rhi = float(i_today["high"].iloc[:3].max())
+                i_rlo = float(i_today["low"].iloc[:3].min())
+                i_last = float(i_today["close"].iloc[-1])
+                idx_intraday_side = 1 if i_last > i_rhi else (-1 if i_last < i_rlo else 0)
     except Exception as exc:  # noqa: BLE001
         log.debug("index HTF fetch failed (%s); continuing with neutral index bias", exc)
 
@@ -1000,6 +1161,8 @@ def scan_live_options(
 
     # Stage 2: politely fetch delivery + option chains ONLY for Stage-1 survivors
     candidates: List[OptionScanCandidate] = []
+    idx_writer_bias = index_net_writer_bias
+    idx_bias_checked = idx_writer_bias is not None
     for sym in raw_syms:
         st = stage1.get(sym)
         if st is None:
@@ -1040,12 +1203,30 @@ def scan_live_options(
                     fh_p = assess_chain_health(rec_p).state.value if rec_p else None
                     chain_cache[setup_dte] = (ex_p, dt_p, rec_p, ltp_p, fh_p)
                 expiry, dte, rec, ltp_ctx, feed_state = chain_cache[setup_dte]
+                if sym == "NIFTY" and ltp_ctx and ltp_ctx.get("net_writer_bias") is not None:
+                    idx_writer_bias = int(ltp_ctx["net_writer_bias"])
+                    idx_bias_checked = True
+                elif not idx_bias_checked:
+                    idx_bias_checked = True
+                    try:
+                        _, _, n_rec = _fetch_chain_with_fallback(
+                            "NIFTY", as_of_date=as_of_date, min_dte=0,
+                            http=http, dhan_client=dhan, chain_source=chain_source,
+                        )
+                        n_ltp = ltp_features(n_rec) if n_rec else None
+                        if n_ltp and n_ltp.get("net_writer_bias") is not None:
+                            idx_writer_bias = int(n_ltp["net_writer_bias"])
+                    except Exception:  # noqa: BLE001
+                        pass
 
+            eff_vol, eff_oi, eff_spr = rules.effective_liquidity_floors(is_idx)
             opt_pick = (
                 pick_option_contract(
                     rec, st["last"], dte or setup_dte, st["rv20_pct"] / 100.0,
                     side, target_delta=rules.target_delta,
                     symbol=sym, lot_map=lot_map,
+                    prefer_liquid=rules.prefer_liquid_strike,
+                    min_volume=eff_vol, min_oi=eff_oi, max_spread_pct=eff_spr,
                 )
                 if (rec and side != 0) else None
             )
@@ -1075,6 +1256,8 @@ def scan_live_options(
                 feed_health=feed_state,
                 setup=setup_name,
                 chain_skipped=not want_chain,
+                index_net_writer_bias=idx_writer_bias,
+                index_intraday_side=idx_intraday_side,
             ))
 
     return rank_option_candidates(candidates), errors

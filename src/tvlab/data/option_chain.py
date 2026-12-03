@@ -451,6 +451,13 @@ def _volume(leg: Optional[Dict[str, Any]]) -> int:
         return 0
 
 
+def _oi_chg(leg: Optional[Dict[str, Any]]) -> int:
+    try:
+        return int(round(float((leg or {}).get("changeinOpenInterest") or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _last_price(leg: Optional[Dict[str, Any]]) -> Optional[float]:
     try:
         v = float((leg or {}).get("lastPrice") or 0)
@@ -612,15 +619,29 @@ def ltp_features(record: Dict[str, Any], band: float = DEFAULT_BAND,
     ce_vol_items: List[Tuple[float, int]] = []
     pe_oi_items: List[Tuple[float, int]] = []
     pe_vol_items: List[Tuple[float, int]] = []
+    ce_oi_sum = 0
+    pe_oi_sum = 0
+    ce_vol_sum = 0
+    pe_vol_sum = 0
+    ce_oi_chg_sum = 0
+    pe_oi_chg_sum = 0
     by_strike: Dict[float, Dict[str, Any]] = {}
     for r in in_band:
         k = float(r["strikePrice"])
         by_strike[k] = r
         ce, pe = r.get("CE"), r.get("PE")
-        ce_oi_items.append((k, _oi(ce)))
-        ce_vol_items.append((k, _volume(ce)))
-        pe_oi_items.append((k, _oi(pe)))
-        pe_vol_items.append((k, _volume(pe)))
+        c_oi, p_oi = _oi(ce), _oi(pe)
+        c_vol, p_vol = _volume(ce), _volume(pe)
+        ce_oi_items.append((k, c_oi))
+        ce_vol_items.append((k, c_vol))
+        pe_oi_items.append((k, p_oi))
+        pe_vol_items.append((k, p_vol))
+        ce_oi_sum += c_oi
+        pe_oi_sum += p_oi
+        ce_vol_sum += c_vol
+        pe_vol_sum += p_vol
+        ce_oi_chg_sum += _oi_chg(ce)
+        pe_oi_chg_sum += _oi_chg(pe)
 
     res_oi_k, res_oi_wtt, res_oi_wtb = _shifting_ratios(ce_oi_items, spot)
     ce_vol_k, res_vol_wtt, res_vol_wtb = _shifting_ratios(ce_vol_items, spot)
@@ -639,13 +660,19 @@ def ltp_features(record: Dict[str, Any], band: float = DEFAULT_BAND,
     coa = _coa_regime(sup_state, res_state)
 
     eor = None
+    res_oi_chg = None
     if res_strike is not None:
-        ce_ltp = _last_price((by_strike.get(res_strike) or {}).get("CE"))
+        res_ce = (by_strike.get(res_strike) or {}).get("CE")
+        ce_ltp = _last_price(res_ce)
         eor = round(res_strike + (ce_ltp or 0.0), 2)
+        res_oi_chg = _oi_chg(res_ce)
     eos = None
+    sup_oi_chg = None
     if sup_strike is not None:
-        pe_ltp = _last_price((by_strike.get(sup_strike) or {}).get("PE"))
+        sup_pe = (by_strike.get(sup_strike) or {}).get("PE")
+        pe_ltp = _last_price(sup_pe)
         eos = round(sup_strike - (pe_ltp or 0.0), 2)
+        sup_oi_chg = _oi_chg(sup_pe)
 
     def dist(lvl: Optional[float]) -> Optional[float]:
         return round((lvl / spot - 1) * 100, 2) if lvl else None
@@ -667,6 +694,13 @@ def ltp_features(record: Dict[str, Any], band: float = DEFAULT_BAND,
         "eos": eos,
         "eor_dist_pct": dist(eor),
         "eos_dist_pct": dist(eos),
+        "oi_pcr": round(pe_oi_sum / ce_oi_sum, 2) if ce_oi_sum > 0 else None,
+        "vol_pcr": round(pe_vol_sum / ce_vol_sum, 2) if ce_vol_sum > 0 else None,
+        "ce_oi_chg": ce_oi_chg_sum,
+        "pe_oi_chg": pe_oi_chg_sum,
+        "net_writer_bias": int(pe_oi_chg_sum - ce_oi_chg_sum),
+        "res_oi_chg": res_oi_chg,
+        "sup_oi_chg": sup_oi_chg,
     }
 
 

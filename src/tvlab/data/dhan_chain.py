@@ -137,6 +137,8 @@ def _convert_dhan_leg(raw: Optional[Mapping[str, Any]], lot_size: Optional[int])
     ltp = _num(raw.get("last_price") or raw.get("ltp"), 0.0)
     iv = _num(raw.get("implied_volatility") or raw.get("iv"), 0.0)
     oi = int(_num(raw.get("oi") or raw.get("open_interest"), 0.0))
+    prev_oi_raw = raw.get("previous_oi") if raw.get("previous_oi") is not None else raw.get("previous_open_interest")
+    oi_chg = (oi - int(_num(prev_oi_raw, 0.0))) if prev_oi_raw is not None else int(_num(raw.get("change_in_oi"), 0.0))
     vol = int(_num(raw.get("volume") or raw.get("traded_volume"), 0.0))
     bid = _num(raw.get("top_bid_price") or raw.get("bid"), 0.0)
     ask = _num(raw.get("top_ask_price") or raw.get("ask"), 0.0)
@@ -146,6 +148,7 @@ def _convert_dhan_leg(raw: Optional[Mapping[str, Any]], lot_size: Optional[int])
         "lastPrice": ltp,
         "impliedVolatility": iv,
         "openInterest": oi,
+        "changeinOpenInterest": oi_chg,
         "totalTradedVolume": vol,
         "buyPrice1": bid,
         "sellPrice1": ask,

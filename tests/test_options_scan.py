@@ -466,3 +466,259 @@ def test_top_fo_selector_and_stage2_skips_chain_on_no_signal():
     assert len(cands) == 3
     assert chain_calls == []
     assert all(c.vetoes == ("no_orb_signal",) for c in cands)
+
+
+def test_rule_2_does_not_veto_cleared_strong_wall():
+    # DIVISLAB-like: spot (12229) already broke ABOVE STRONG call wall (12000 -> -1.87%)
+    ce = evaluate_option_candidate(
+        symbol="DIVISLAB", as_of_ist="10:20", spot=12229.0,
+        or_low=12076.0, or_high=12200.0, side=1, orb_time="09:45",
+        breakout_level=12200.0, underlying_stop=12138.0, cur_r=0.20,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=48.0,
+        option=_good_opt(strike=12100.0, ltp=490.0, bid=489.0, ask=491.0, spread_pct=0.41, atm_iv=29.0),
+        ltp=_good_ltp(res_strike=12000.0, res_state="STRONG"),
+    )
+    assert ce.approved is True
+    assert ce.strong_wall_dist_pct == pytest.approx(-1.87)
+    assert not any(v.startswith("strong_call_wall_near") for v in ce.vetoes)
+
+    # PE: spot (1580) already broke BELOW STRONG put wall (1600 -> -1.27%)
+    pe = evaluate_option_candidate(
+        symbol="ICICIBANK", as_of_ist="10:20", spot=1580.0,
+        or_low=1585.0, or_high=1600.0, side=-1, orb_time="09:45",
+        breakout_level=1585.0, underlying_stop=1600.0, cur_r=0.20,
+        stopped=False, htf_trend=-1, index_htf_trend=-1, rv20_pct=32.0,
+        option=_good_opt(option_type="PE", strike=1600.0, ltp=50.0, delta=-0.60, atm_iv=20.0),
+        ltp=_good_ltp(sup_strike=1600.0, sup_state="STRONG"),
+    )
+    assert pe.approved is True
+    assert pe.strong_wall_dist_pct == pytest.approx(-1.27)
+    assert not any(v.startswith("strong_put_wall_near") for v in pe.vetoes)
+
+
+def test_strong_default_vs_weak_preset_and_liquid_strike_picker(monkeypatch):
+    from tvlab.screener import options_scan as oscan
+
+    strong = OptionFilterConfig()
+    weak = OptionFilterConfig.weak()
+    assert strong.min_option_volume == 3000 and strong.max_spread_pct == 0.60
+    assert weak.stop_mode == "midpoint_on_wide" and weak.max_chase_ratio == 0.75 and weak.max_entry_r == 0.35
+    assert weak.effective_liquidity_floors(is_index=False) == (750, 750, 1.25)
+    assert weak.effective_liquidity_floors(is_index=True) == (1000, 2000, 0.80)
+
+    # Stock monthly option with realistic morning depth fails strong, passes weak
+    maruti_opt = _good_opt(strike=13500.0, ltp=470.0, bid=467.0, ask=471.5, spread_pct=0.96, volume=1691, oi=1304, atm_iv=25.0)
+    c_strong = evaluate_option_candidate(
+        symbol="MARUTI", as_of_ist="10:20", spot=13605.0, or_low=13380.0, or_high=13591.0,
+        side=1, orb_time="10:00", breakout_level=13591.0, underlying_stop=13485.5,
+        cur_r=0.13, stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=38.45,
+        option=maruti_opt, ltp=_good_ltp(res_strike=14000.0), rules=strong,
+    )
+    c_weak = evaluate_option_candidate(
+        symbol="MARUTI", as_of_ist="10:20", spot=13605.0, or_low=13380.0, or_high=13591.0,
+        side=1, orb_time="10:00", breakout_level=13591.0, underlying_stop=13485.5,
+        cur_r=0.13, stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=38.45,
+        option=maruti_opt, ltp=_good_ltp(res_strike=14000.0), rules=weak,
+    )
+    assert c_strong.approved is False
+    assert c_weak.approved is True
+
+    # prefer_liquid=True steps from thin 0.60-delta strike (980) to liquid 0.50-delta strike (1000)
+    rec = {
+        "underlyingValue": 1000.0,
+        "data": [
+            {"strikePrice": 980.0,
+             "CE": {"lastPrice": 35.0, "impliedVolatility": 25.0, "openInterest": 200,
+                    "totalTradedVolume": 150, "buyPrice1": 34.0, "sellPrice1": 36.0}},
+            {"strikePrice": 1000.0,
+             "CE": {"lastPrice": 22.0, "impliedVolatility": 24.0, "openInterest": 6000,
+                    "totalTradedVolume": 9000, "buyPrice1": 21.95, "sellPrice1": 22.05},
+             "PE": {"lastPrice": 18.0, "impliedVolatility": 24.5, "openInterest": 5500,
+                    "totalTradedVolume": 7000}},
+        ],
+    }
+    strict_pick = pick_option_contract(rec, spot=1000.0, dte=30, rv20_frac=0.25, side=1, target_delta=0.65)
+    liq_pick = pick_option_contract(
+        rec, spot=1000.0, dte=30, rv20_frac=0.25, side=1, target_delta=0.65,
+        prefer_liquid=True, min_volume=750, min_oi=750, max_spread_pct=1.25,
+    )
+    assert strict_pick["strike"] == 980.0
+    assert liq_pick["strike"] == 1000.0
+
+    # CLI wires --weak -> OptionFilterConfig.weak(), while default remains strict strong
+    captured = []
+    monkeypatch.setattr(cli_mod, "_chain_client", lambda: ChainHttp(fetcher=lambda u, t: b"{}", delay=0))
+    monkeypatch.setattr(oscan, "scan_live_options", lambda cfg, syms, **kw: (captured.append(kw["rules"]) or [], {}))
+    runner = CliRunner()
+    res_strong = runner.invoke(cli, ["options", "scan", "--symbols", "RELIANCE", "--cached", "--json", "--no-log"])
+    res_weak = runner.invoke(cli, ["options", "scan", "--symbols", "RELIANCE", "--cached", "--weak", "--json", "--no-log"])
+    assert res_strong.exit_code == 0 and res_weak.exit_code == 0
+    assert captured[0].prefer_liquid_strike is False and captured[0].stock_max_spread_pct is None
+    assert captured[1].prefer_liquid_strike is True and captured[1].stock_max_spread_pct == 1.25
+
+
+def test_advisory_oi_pcr_vol_pcr_and_wall_short_covering_flow():
+    from tvlab.data.option_chain import ltp_features
+    from tvlab.screener.scan_log import record_from_candidate
+
+    rec = {
+        "underlyingValue": 1000.0,
+        "data": [
+            {
+                "strikePrice": 980.0,
+                "CE": {"openInterest": 1000, "changeinOpenInterest": 100, "totalTradedVolume": 2000, "lastPrice": 35.0},
+                "PE": {"openInterest": 8000, "changeinOpenInterest": 3000, "totalTradedVolume": 6000, "lastPrice": 10.0},
+            },
+            {
+                "strikePrice": 1020.0,
+                "CE": {"openInterest": 9000, "changeinOpenInterest": -1200, "totalTradedVolume": 5000, "lastPrice": 15.0},
+                "PE": {"openInterest": 2000, "changeinOpenInterest": 500, "totalTradedVolume": 3000, "lastPrice": 30.0},
+            },
+        ],
+    }
+    ltp = ltp_features(rec)
+    assert ltp is not None
+    assert ltp["oi_pcr"] == pytest.approx(1.0)
+    assert ltp["vol_pcr"] == pytest.approx(9000 / 7000, abs=0.01)
+    assert ltp["ce_oi_chg"] == -1100
+    assert ltp["pe_oi_chg"] == 3500
+    assert ltp["net_writer_bias"] == 4600
+    assert ltp["res_oi_chg"] == -1200
+
+    # Advisory fields attach cleanly and log to scan_log without creating new vetoes
+    ce = evaluate_option_candidate(
+        symbol="FLOW", as_of_ist="10:30", spot=1000.0,
+        or_low=990.0, or_high=998.0, side=1, orb_time="10:00",
+        breakout_level=998.0, underlying_stop=990.0, cur_r=0.20,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=30.0,
+        option=_good_opt(atm_iv=20.0), ltp=ltp,
+        index_net_writer_bias=-600000,
+    )
+    assert ce.approved is True
+    assert ce.wall_flow == "CALL_SHORT_COVERING"
+    assert ce.oi_pcr == pytest.approx(1.0)
+    assert ce.net_writer_bias == 4600
+    assert ce.index_net_writer_bias == -600000
+    row = record_from_candidate(ce, session="2026-12-02")
+    assert row["wall_flow"] == "CALL_SHORT_COVERING" and row["vol_pcr"] == ltp["vol_pcr"]
+    assert row["index_net_writer_bias"] == -600000
+
+    # Call writing cap vs Put short covering
+    ltp_cap = {**ltp, "res_oi_chg": 2000, "ce_oi_chg": 4000, "pe_oi_chg": 500}
+    ce_cap = evaluate_option_candidate(
+        symbol="CAP", as_of_ist="10:30", spot=1000.0,
+        or_low=990.0, or_high=998.0, side=1, orb_time="10:00",
+        breakout_level=998.0, underlying_stop=990.0, cur_r=0.20,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=30.0,
+        option=_good_opt(atm_iv=20.0), ltp=ltp_cap,
+    )
+    assert ce_cap.approved is True  # advisory only, zero extra veto
+    assert ce_cap.wall_flow == "CALL_WRITING_CAP"
+
+
+def test_options_scan_approved_only_cli(monkeypatch):
+    import json
+    from click.testing import CliRunner
+    import tvlab.cli as cli_mod
+    import tvlab.screener.options_scan as oscan
+    from tvlab.cli import cli
+    from tvlab.data.option_chain import ChainHttp
+
+    good = evaluate_option_candidate(
+        symbol="GOODOPT", as_of_ist="11:00", spot=1000.0,
+        or_low=990.0, or_high=998.0, side=1, orb_time="10:00",
+        breakout_level=998.0, underlying_stop=990.0, cur_r=0.25,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=30.0,
+        option=_good_opt(atm_iv=20.0),
+    )
+    bad = evaluate_option_candidate(
+        symbol="BADOPT", as_of_ist="11:00", spot=1010.0,
+        or_low=990.0, or_high=998.0, side=1, orb_time="10:00",
+        breakout_level=998.0, underlying_stop=990.0, cur_r=1.50,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=30.0,
+        option=_good_opt(atm_iv=20.0),
+    )
+    assert good.approved is True and bad.approved is False
+
+    monkeypatch.setattr(cli_mod, "_chain_client", lambda: ChainHttp(fetcher=lambda u, t: b"{}", delay=0))
+    monkeypatch.setattr(oscan, "scan_live_options", lambda *a, **kw: ([good, bad], {}))
+    runner = CliRunner()
+
+    res_json = runner.invoke(cli, ["options", "scan", "--symbols", "GOODOPT", "--cached", "--no-log", "--approved-only", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.output)
+    assert [r["symbol"] for r in payload["approved"]] == ["GOODOPT"]
+    assert "all" not in payload
+
+    res_tbl = runner.invoke(cli, ["options", "scan", "--symbols", "GOODOPT", "--cached", "--no-log", "--approved-only"])
+    assert res_tbl.exit_code == 0, res_tbl.output
+    assert "GOODOPT" in res_tbl.output
+    assert "BADOPT" not in res_tbl.output
+    assert "Execution Plan (Approved):" in res_tbl.output
+    assert "ENTRY:" in res_tbl.output and "EXIT:" in res_tbl.output
+
+
+def test_late_session_cutoff_and_weak_flow_index_guards():
+    weak = OptionFilterConfig.weak()
+    assert weak.max_scan_tod == "14:15"
+    assert weak.block_opposing_wall_flow is True
+    assert weak.block_counter_index_tape is True
+
+    # 1. Late session cutoff blocks afternoon re-entries (<70m before 15:25 square-off)
+    late = evaluate_option_candidate(
+        symbol="TVSMOTOR", as_of_ist="15:02", spot=4410.0,
+        or_low=4333.7, or_high=4397.5, side=1, orb_time="10:00",
+        breakout_level=4397.5, underlying_stop=4333.7, cur_r=0.20,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=34.0,
+        option=_good_opt(strike=4400.0, ltp=147.5, atm_iv=28.0),
+        ltp=_good_ltp(res_strike=4600.0), rules=weak,
+    )
+    assert late.approved is False
+    assert "late_session_cutoff(15:02>14:15)" in late.vetoes
+
+    # 2. Weak mode blocks MARUTI-style CALL_WRITING_CAP + bearish NIFTY intraday / writer bias
+    cap_ltp = {
+        **_good_ltp(res_strike=14500.0),
+        "res_oi_chg": 589, "ce_oi_chg": 2016, "pe_oi_chg": 65,
+    }
+    maruti_blocked = evaluate_option_candidate(
+        symbol="MARUTI", as_of_ist="10:20", spot=13605.0,
+        or_low=13380.0, or_high=13591.0, side=1, orb_time="10:00",
+        breakout_level=13591.0, underlying_stop=13485.5, cur_r=0.13,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=38.45,
+        option=_good_opt(strike=13500.0, ltp=470.0, volume=1691, oi=1304, spread_pct=0.96, atm_iv=25.0),
+        ltp=cap_ltp, rules=weak,
+        index_intraday_side=-1, index_net_writer_bias=-4519,
+    )
+    assert maruti_blocked.approved is False
+    assert "opposing_wall_flow(CALL_WRITING_CAP)" in maruti_blocked.vetoes
+    assert "counter_index_intraday(idx=-1)" in maruti_blocked.vetoes
+    assert "counter_index_writer_bias(-4519)" in maruti_blocked.vetoes
+
+    # 3. Put side blocked on PUT_WRITING_FLOOR + positive index writer bias
+    put_floor_ltp = {**_good_ltp(sup_strike=950.0), "sup_oi_chg": 900, "pe_oi_chg": 3000, "ce_oi_chg": 200}
+    pe_blocked = evaluate_option_candidate(
+        symbol="BEAR", as_of_ist="10:30", spot=980.0,
+        or_low=990.0, or_high=1000.0, side=-1, orb_time="10:00",
+        breakout_level=990.0, underlying_stop=1000.0, cur_r=0.20,
+        stopped=False, htf_trend=-1, index_htf_trend=-1, rv20_pct=30.0,
+        option=_good_opt(option_type="PE", atm_iv=20.0), ltp=put_floor_ltp,
+        rules=weak, index_intraday_side=1, index_net_writer_bias=2500,
+    )
+    assert pe_blocked.approved is False
+    assert "opposing_wall_flow(PUT_WRITING_FLOOR)" in pe_blocked.vetoes
+    assert "counter_index_intraday(idx=+1)" in pe_blocked.vetoes
+    assert "counter_index_writer_bias(+2500)" in pe_blocked.vetoes
+
+    # 4. Aligned index tape + CALL_SHORT_COVERING before 14:15 passes cleanly
+    clean_ce = evaluate_option_candidate(
+        symbol="LEADER", as_of_ist="10:25", spot=1220.0,
+        or_low=1190.0, or_high=1215.0, side=1, orb_time="10:00",
+        breakout_level=1215.0, underlying_stop=1202.5, cur_r=0.25,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=35.0,
+        option=_good_opt(strike=1220.0, ltp=40.0, volume=1500, oi=1500, spread_pct=0.80, atm_iv=22.0),
+        ltp={**_good_ltp(res_strike=1200.0), "res_oi_chg": -900, "ce_oi_chg": -400, "pe_oi_chg": 1200},
+        rules=weak, index_intraday_side=1, index_net_writer_bias=3200,
+    )
+    assert clean_ce.approved is True
+    assert clean_ce.wall_flow == "CALL_SHORT_COVERING"
