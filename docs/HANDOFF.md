@@ -266,3 +266,28 @@ symbol, adds `gross = net + fees`). Its output is `output/orb_screen/screen_indi
 - `data/cache/MCX_*.parquet` is **MCX India Ltd the listed stock**, not commodities.
 - Do not push. Do not weaken or gate the existing options strategy, its presets or
   its tests. Anything shared must be opt-in with defaults preserved.
+
+## 8. Closed questions (measured - do not reopen)
+
+**Can a <=20% move be bought BEFORE it jumps?** No. Scratch study
+`output/firstleg_continuation.py` over `output/bhav_long` (1,710 unique sessions
+from 1,804 files, Jan-2020 -> Nov-2026, 3,486 symbols):
+
+- Rule: the day closes +5..15% (so not band-locked), close in the top 15% of its
+  range, >=Rs20cr turnover -> buy the **next open**, sell at the close of day t+h,
+  0.30% per side.
+- 17,114 candidates, median 8 per session, 86 sessions had none.
+- Net of 0.60% round trip on close-to-close: h1 median **-1.09%** (win 42%),
+  h3 **-1.15%** (win 45%), h5 **-1.04%** (win 47%); net 10th pct
+  -4.44 / -7.27 / -8.92%. Negative in every calendar year at every horizon.
+- Controls (h3, net median): any liquid stock-day -0.81%; the same +5..15% bucket
+  without the close-in-range / turnover filters -1.50%. The "closed strong"
+  filter makes the result worse, not better.
+- You pay a median **+0.52%** overnight gap at entry and the day then closes
+  below the open (42% win at h1): the measured move is the gap, and buying it
+  loses. That is the same money the gap-carry trade already harvests.
+
+Conclusion: the pre-jump hunt is closed on evidence. The only measured positive
+edge stays the post-jump **gap carry** (buy the event close, sell the next open:
++0.70% median, 63% win, 1,108 trades; `docs/BTST.md`,
+`scripts/gap_carry_scan.py`), and it should be forward-tested, not re-derived.
