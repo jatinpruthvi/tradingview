@@ -568,6 +568,120 @@ def run_option_walk_forward(
     )
 
 
+def run_option_walk_forward_study(
+    cfg: AppConfig,
+    symbols: Optional[List[str]] = None,
+    source: Optional[str] = None,
+    configs: Optional[Sequence[OptionSimConfig]] = None,
+    store: Optional[Any] = None,
+    lot_map: Optional[Dict[str, int]] = None,
+    include_delivery: bool = False,
+) -> pd.DataFrame:
+    """Per-config stitched out-of-sample table for the option-buying hypotheses.
+
+    The user-facing counterpart of
+    :func:`~tvlab.backtest.options_sim.run_option_study`: instead of scoring each
+    config on the full sample, every config is run as a *fixed* hypothesis through
+    :func:`run_option_walk_forward` (train windows are evaluated, test windows are
+    the only ones scored) and the stitched OOS curves are pooled equal-weight
+    across symbols. A fixed config is not fitted, so nothing is selected on the
+    same data it is scored on; the DSR is still charged with the full config count
+    because every row is a measured trial.
+
+    This is deliberately different from ``run_option_walk_forward`` with all
+    configs at once: the selecting version reports one curve and hides which
+    hypothesis carried it, which is the wrong shape for a study table.
+    """
+    from ..data.store import DataStore  # local import avoids a cycle at module load
+
+    store = store or DataStore(cfg)
+    syms = list(symbols or cfg.universe.symbols) or ["^NSEI"]
+    configs = list(configs or default_option_sweep())
+    tf = cfg.timeframe.execution
+
+    data: Dict[str, tuple[pd.DataFrame, Optional[pd.DataFrame]]] = {}
+    for sym in syms:
+        try:
+            df = store.ohlcv(sym, tf, source=source)
+            bias_src = "nse_delivery" if (include_delivery and not sym.startswith("^")) else source
+            try:
+                bias = store.bias_frame(sym, source=bias_src)
+            except Exception:  # noqa: BLE001
+                bias = store.bias_frame(sym, source=source)
+            data[sym] = (df, bias)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("option walk-forward study skipped %s: %s", sym, exc)
+
+    if not data:
+        return pd.DataFrame()
+
+    bpy = bars_per_year(tf, cfg.universe.market)
+    n_trials = max(len(configs), 1)
+    init_cap = float(cfg.backtest.initial_capital)
+    rows: List[Dict[str, Any]] = []
+
+    for ocfg in configs:
+        curves: List[pd.Series] = []
+        all_trades: List[pd.DataFrame] = []
+        used: List[str] = []
+        windows = 0
+        for sym, (df, bias) in data.items():
+            try:
+                wf = run_option_walk_forward(
+                    cfg, sym, df, bias=bias, configs=[ocfg], lot_map=lot_map,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("option walk-forward %s/%s failed: %s", ocfg.name, sym, exc)
+                continue
+            eq = wf.oos_equity
+            if eq is None or len(eq) == 0:
+                continue
+            # Divide by the full universe, not just the usable names: a name that
+            # produced no OOS curve must leave its allocation idle rather than
+            # silently concentrating the portfolio in the survivors.
+            curves.append((eq / init_cap) * (init_cap / len(data)))
+            if not wf.oos_trades.empty:
+                all_trades.append(wf.oos_trades)
+            used.append(sym)
+            windows += len(wf.windows)
+
+        if not curves:
+            log.warning("option walk-forward: no OOS curve for config %s", ocfg.name)
+            continue
+
+        idx = curves[0].index
+        for c_ser in curves[1:]:
+            idx = idx.union(c_ser.index)
+        aligned = [c_ser.reindex(idx).ffill().bfill() for c_ser in curves]
+        port_eq = aligned[0]
+        for c_ser in aligned[1:]:
+            port_eq = port_eq.add(c_ser)
+        port_trades = pd.concat(all_trades, ignore_index=True) if all_trades else pd.DataFrame()
+
+        m = full_report(port_eq, port_trades, periods_per_year=bpy,
+                        n_trials=n_trials, initial_capital=init_cap)
+        rows.append({
+            "config": ocfg.name,
+            "delta": ocfg.target_delta,
+            "dte": ocfg.dte_days,
+            "hold_bars": ocfg.max_hold_bars if ocfg.max_hold_bars is not None else "EOD",
+            "iv_markup": ocfg.iv_rv_markup,
+            "return_pct": m.get("total_return_pct"),
+            "cagr_pct": m.get("cagr_pct"),
+            "sharpe": m.get("sharpe"),
+            "dsr": (m.get("deflated_sharpe") or {}).get("dsr"),
+            "profit_factor": m.get("profit_factor"),
+            "max_dd_pct": m.get("max_drawdown_pct"),
+            "trades": m.get("n_trades"),
+            "win_rate": m.get("win_rate"),
+            "avg_r": m.get("avg_r"),
+            "fees": m.get("total_fees"),
+            "symbols": len(used),
+            "windows": windows,
+        })
+    return pd.DataFrame(rows)
+
+
 def _stitch(pieces: List[pd.Series], initial_capital: float) -> pd.Series:
     """Chain per-window equity curves into one continuous OOS curve.
 

@@ -65,7 +65,7 @@ RECORD_COLUMNS: Tuple[str, ...] = (
     "sup_strike", "sup_state", "res_strike", "res_state", "strong_wall_dist_pct",
     "expiry", "dte", "strike", "option_type",
     "option_ltp", "bid", "ask", "spread_pct", "option_volume", "option_oi",
-    "delta", "atm_iv", "iv_rv_ratio",
+    "delta", "atm_iv", "iv_rv_ratio", "iv_pctile_rank",
     "opt_entry_limit", "opt_entry_low", "opt_entry_high", "opt_fill_status",
     "premium_stop", "premium_target", "lot_size", "recommended_lots",
     "est_rt_cost_inr", "cost_pct_of_prem", "feed_health",

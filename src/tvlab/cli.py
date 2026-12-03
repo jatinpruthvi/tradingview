@@ -1524,14 +1524,18 @@ def variants(market, style, config, set_pairs, symbols, data_source, preset,
               help="optional CSV path to save the option sweep table")
 @click.option("--premium-grid", is_flag=True,
               help="run the 3x3 premium stop/target grid as 9 separate trials")
+@click.option("--walk-forward", "walk_forward", is_flag=True,
+              help="score each config on stitched out-of-sample windows instead of the full sample")
+@click.option("--config-name", default=None,
+              help="with --walk-forward, run only this sweep config (single-hypothesis check)")
 @click.pass_context
 def options_cmd(ctx, market, style, config, set_pairs, symbols, strategy_name,
                 data_source, max_chase, stop_mode, no_htf, risk_pct, capital,
-                include_delivery, premium_grid, out) -> None:
+                include_delivery, premium_grid, walk_forward, config_name, out) -> None:
     """Black-Scholes option-buying sweep and live CE/PE scanner."""
     if ctx.invoked_subcommand is not None:
         return
-    from .backtest.options_sim import run_option_study
+    from .backtest.options_sim import default_option_sweep, run_option_study
 
     cfg = _cfg(market, style, config, set_pairs, data_source)
     overrides: Dict[str, Any] = {
@@ -1551,26 +1555,55 @@ def options_cmd(ctx, market, style, config, set_pairs, symbols, strategy_name,
     cfg = cfg.merge(overrides)
     syms = _symbols_arg(cfg, symbols)
 
-    with console.status(f"simulating option-buying sweep on {len(syms)} symbol(s)..."):
-        from .backtest.options_sim import premium_exit_grid
+    from .backtest.options_sim import premium_exit_grid
 
-        configs = premium_exit_grid() if premium_grid else None
-        df = run_option_study(cfg, symbols=syms, source=data_source,
-                              include_delivery=include_delivery, configs=configs)
+    pool = premium_exit_grid() if premium_grid else default_option_sweep()
+    configs = pool
+    if config_name:
+        configs = [c for c in pool if c.name == config_name]
+        if not configs:
+            raise click.BadParameter(
+                f"no option config named {config_name!r}; available: "
+                + ", ".join(c.name for c in pool),
+                param_hint="--config-name",
+            )
+
+    mode = "walk-forward OOS" if walk_forward else "in-sample sweep"
+    with console.status(f"running option {mode} on {len(syms)} symbol(s)..."):
+        if walk_forward:
+            from .backtest.walkforward import run_option_walk_forward_study
+
+            df = run_option_walk_forward_study(
+                cfg, symbols=syms, source=data_source, configs=configs,
+                include_delivery=include_delivery,
+            )
+        else:
+            df = run_option_study(cfg, symbols=syms, source=data_source,
+                                  include_delivery=include_delivery, configs=configs)
+
+    if df.empty:
+        console.print("[yellow]No option config produced a usable curve; nothing to show.[/yellow]")
+        return
 
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(out, index=False)
 
-    t = Table(title=f"Option buying sweep ({cfg.strategy.name}) - {cfg.universe.market} "
+    title_prefix = "Option walk-forward OOS" if walk_forward else "Option buying sweep"
+    t = Table(title=f"{title_prefix} ({cfg.strategy.name}) - {cfg.universe.market} "
                     f"{cfg.timeframe.execution} [{len(syms)} symbols]")
     for col in df.columns:
         t.add_column(str(col), justify="left" if col in ("config", "hold_bars") else "right")
     for _, row in df.iterrows():
         t.add_row(*[_cell(row[c]) for c in df.columns])
     console.print(t)
-    console.print("\n[dim]Modelled via causal trailing 20d RV x iv_markup and Black-Scholes Gamma/Theta; "
-                  "rupee rows include INR 20/order + statutory charges.[/dim]")
+    if walk_forward:
+        console.print("\n[dim]Every row is a FIXED config scored only on its stitched test "
+                      "windows; DSR is charged with the full table's trial count. "
+                      "Training windows are evaluated for selection but never reported.[/dim]")
+    else:
+        console.print("\n[dim]Modelled via causal trailing 20d RV x iv_markup and Black-Scholes Gamma/Theta; "
+                      "rupee rows include INR 20/order + statutory charges.[/dim]")
 
 
 # -------------------------------------------------------------------- validate
@@ -2345,6 +2378,8 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
               help="rule 4: max bid-ask spread %")
 @click.option("--max-iv-rv", type=float, default=1.05, show_default=True,
               help="rule 5: max ATM IV / RV20 ratio")
+@click.option("--max-iv-pctile", type=float, default=None,
+              help="opt-in S1 gate: max ATM IV percentile rank (0..1) vs trailing chain panel")
 @click.option("--min-top-lots", type=float, default=2.0, show_default=True,
               help="rule 4b: min top-book depth in lots (when bid/ask qty & lot size available)")
 @click.option("--max-cost-pct", type=float, default=3.0, show_default=True,
@@ -2394,8 +2429,8 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
 @click.option("--no-log", is_flag=True, help="do not write the forward scan log")
 @_catch_data_error
 def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
-                 no_htf, min_vol, min_oi, max_spread, max_iv_rv, min_top_lots,
-                 max_cost_pct, max_delivery, losing_time_stop, max_chase,
+                 no_htf, min_vol, min_oi, max_spread, max_iv_rv, max_iv_pctile,
+                 min_top_lots, max_cost_pct, max_delivery, losing_time_stop, max_chase,
                  stop_mode, min_dte_index, min_rv20, max_idx_rv20, engine,
                  confirm_close, risk_pct, max_prem_pct, capital,
                  chain_source, top_fo, no_delivery, cached, weak,
@@ -2419,6 +2454,7 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
         "min_strong_wall_dist_pct": min_wall_dist,
         "require_htf_alignment": not no_htf,
         "max_iv_rv_ratio": max_iv_rv,
+        "max_iv_pctile": max_iv_pctile,
         "min_top_book_lots": min_top_lots,
         "max_cost_pct_of_prem": max_cost_pct,
         "max_prev_delivery_pct": max_delivery,

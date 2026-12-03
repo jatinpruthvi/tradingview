@@ -748,3 +748,90 @@ def test_vol_regime_sizing_scales_live_lots_and_defaults_off():
     assert defaults.vol_regime_sizing is False
     assert defaults.vol_size_min == 0.5 and defaults.vol_size_max == 1.5
     assert defaults.vol_size_cheap_iv_rv == 0.90 and defaults.vol_size_rich_iv_rv == 1.05
+
+
+def test_live_iv_percentile_gate_and_warmup():
+    from datetime import date
+    import pandas as pd
+    from tvlab.screener.options_scan import iv_percentile_from_panel
+    from tvlab.screener.scan_log import record_from_candidate
+
+    panel = pd.DataFrame([
+        {"as_of": "2026-11-20", "symbol": "RELIANCE", "atm_iv": 16.0},
+        {"as_of": "2026-11-21", "symbol": "RELIANCE", "atm_iv": 18.0},
+        {"as_of": "2026-11-22", "symbol": "RELIANCE", "atm_iv": 20.0},
+        {"as_of": "2026-11-23", "symbol": "RELIANCE", "atm_iv": 22.0},
+        {"as_of": "2026-11-24", "symbol": "RELIANCE", "atm_iv": 24.0},
+        # Same-day row on as_of must be excluded so the rank stays causal
+        {"as_of": "2026-11-25", "symbol": "RELIANCE", "atm_iv": 99.0},
+        {"as_of": "2026-11-24", "symbol": "INFY", "atm_iv": 20.0},
+    ])
+
+    # Warmup shortfall (< 5 sessions) leaves rank None (gate inert)
+    assert iv_percentile_from_panel(
+        panel, "INFY", 30.0, as_of=date(2026, 11, 25), min_sessions=5,
+    ) is None
+
+    # 5 prior sessions [16, 18, 20, 22, 24]: 26.0 is above all 5 -> 1.0; 17.0 -> 0.2
+    assert iv_percentile_from_panel(
+        panel, "RELIANCE.NS", 26.0, as_of=date(2026, 11, 25), min_sessions=5,
+    ) == pytest.approx(1.0)
+    assert iv_percentile_from_panel(
+        panel, "RELIANCE", 17.0, as_of=date(2026, 11, 25), min_sessions=5,
+    ) == pytest.approx(0.2)
+
+    base = dict(
+        symbol="RELIANCE", as_of_ist="10:25", spot=1373.2,
+        or_low=1362.0, or_high=1373.8, side=1, orb_time="10:25",
+        breakout_level=1373.8, underlying_stop=1362.0, cur_r=-0.05,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=30.0,
+        ltp=_good_ltp(), as_of=date(2026, 11, 25), chain_panel=panel,
+    )
+    gated = OptionFilterConfig(max_iv_pctile=0.80, iv_pctile_min_sessions=5)
+
+    # Expensive vs trailing panel (26.0 -> rank 1.0 > 0.80) is vetoed even though IV/RV < 1.05
+    rich = evaluate_option_candidate(**base, option=_good_opt(atm_iv=26.0), rules=gated)
+    assert rich.approved is False
+    assert rich.iv_pctile_rank == pytest.approx(1.0)
+    assert any(v.startswith("high_iv_pctile(") for v in rich.vetoes)
+
+    # Cheap vs trailing panel (17.0 -> rank 0.2 <= 0.80) passes and records rank
+    cheap = evaluate_option_candidate(**base, option=_good_opt(atm_iv=17.0), rules=gated)
+    assert cheap.approved is True
+    assert cheap.iv_pctile_rank == pytest.approx(0.2)
+    rec = record_from_candidate(cheap, session="2026-11-25")
+    assert rec["iv_pctile_rank"] == pytest.approx(0.2)
+
+    # Gate off by default -> iv_pctile_rank stays None and rich IV passes
+    off = evaluate_option_candidate(**base, option=_good_opt(atm_iv=26.0))
+    assert off.approved is True
+    assert off.iv_pctile_rank is None
+    assert OptionFilterConfig().max_iv_pctile is None
+
+    # Warmup shortfall on INFY leaves the gated scan inert, not vetoed
+    warmup = evaluate_option_candidate(
+        **{**base, "symbol": "INFY"}, option=_good_opt(atm_iv=26.0), rules=gated,
+    )
+    assert warmup.approved is True
+    assert warmup.iv_pctile_rank is None
+
+
+def test_cli_options_scan_max_iv_pctile_wiring(monkeypatch):
+    from click.testing import CliRunner
+    import tvlab.cli as cli_mod
+    import tvlab.screener.options_scan as oscan
+    from tvlab.cli import cli
+    from tvlab.data.option_chain import ChainHttp
+
+    captured = []
+    monkeypatch.setattr(cli_mod, "_chain_client", lambda: ChainHttp(fetcher=lambda u, t: b"{}", delay=0))
+    monkeypatch.setattr(oscan, "scan_live_options", lambda cfg, syms, **kw: (captured.append(kw["rules"]) or [], {}))
+    runner = CliRunner()
+    res_def = runner.invoke(cli, ["options", "scan", "--symbols", "RELIANCE", "--cached", "--json", "--no-log"])
+    res_set = runner.invoke(cli, [
+        "options", "scan", "--symbols", "RELIANCE", "--cached", "--json", "--no-log",
+        "--max-iv-pctile", "0.8",
+    ])
+    assert res_def.exit_code == 0 and res_set.exit_code == 0
+    assert captured[0].max_iv_pctile is None
+    assert captured[1].max_iv_pctile == pytest.approx(0.8)

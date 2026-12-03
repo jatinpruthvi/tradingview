@@ -41,7 +41,14 @@ from tvlab.data.base import bars_per_year
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "data" / "cache"
 
-DEFAULT_SYMBOLS = ("RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "SBIN.NS")
+#: Keep in step with scripts/fetch_option_validation_data.py: the same 20 liquid
+#: F&O names, so a fetch followed by this script is one controlled sample.
+DEFAULT_SYMBOLS = (
+    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
+    "SBIN.NS", "ITC.NS", "BHARTIARTL.NS", "KOTAKBANK.NS", "LT.NS",
+    "TMPV.NS", "BAJFINANCE.NS", "AXISBANK.NS", "MARUTI.NS", "SUNPHARMA.NS",
+    "TITAN.NS", "HCLTECH.NS", "WIPRO.NS", "ASIANPAINT.NS", "TATASTEEL.NS",
+)
 VARIANTS = (
     "itm65_7dte_60m",
     "itm65_7dte_eod",
@@ -50,10 +57,20 @@ VARIANTS = (
     "itm65_rv_pctile_eod",
     "itm65_vol_size_eod",
     "itm65_tod_cutoff_eod",
+    "itm65_tod_1100_eod",
+    "itm65_tod_1030_eod",
     "itm65_stop_worst_fill_eod",
     "itm65_stop_bounds_eod",
+    "itm65_rv_dyn_dte_eod",
 )
-SURVIVORS = ("itm65_7dte_eod", "itm65_dyn_dte_eod", "itm65_rv_pctile_eod", "itm65_vol_size_eod")
+SURVIVORS = (
+    "itm65_7dte_eod",
+    "itm65_dyn_dte_eod",
+    "itm65_rv_pctile_eod",
+    "itm65_vol_size_eod",
+    "itm65_tod_1100_eod",
+    "itm65_rv_dyn_dte_eod",
+)
 
 
 def _best_exec_cache(symbol: str) -> Optional[Path]:

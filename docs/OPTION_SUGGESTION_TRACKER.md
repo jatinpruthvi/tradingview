@@ -29,8 +29,10 @@ option-buying improvement proposals against the tree, before any further code wa
 - **Change:** `rv_percentile()` + `_trailing_rv_history()` in `backtest/options_sim.py`; `OptionSimConfig.max_rv_pctile` (0..1, default `None` = off) and `rv_pctile_window` (default 60 sessions). The entry gate ranks the bar's causal RV20 against its own trailing session history (de-duplicated to one value per session, oldest→newest) and skips with `high_rv_pctile` when the rank exceeds the cap. Warmup (<5 sessions) leaves the gate inert, not vetoing.
 - **Sweep:** added `itm65_rv_pctile_eod` (`target_delta=0.65`, EOD hold, `max_rv_pctile=0.80`).
 - **Tests:** `test_rv_percentile_ranks_current_vol_in_trailing_history`, `test_rv_percentile_trims_the_most_recent_window_and_needs_warmup`, `test_max_rv_pctile_vetoes_expensive_vol_and_defaults_off`.
-- **Design note (deep-check finding):** NSE publishes no IV history (`data/option_chain.py`: "cannot be backfilled"), so the simulator ranks the synthetic pricing vol. `iv = rv20 × iv_rv_markup` with a constant markup is order-equivalent to ranking `rv20` within RV history, which is exactly what a live IV percentile measures once the chain recorder has accumulated enough sessions. The live scan keeps its single-point `iv_rv_ratio` veto until that panel history exists (`chain_study.py` already consumes `atm_iv` / `iv_rv_ratio` from the panel).
-- **Validation result:** fixed-config OOS +7.52% vs the EOD baseline's +6.76% with **fewer trades** (40 vs 48), better PF (2.52 vs 2.15), better avg R (0.45 vs 0.34), better win rate (60% vs 50%) and lower drawdown (2.07% vs 2.27%). Improves 6 of 25 symbol×window cells, unchanged in 18, worse in 1; survives the worst-fill bound (7.38%) and rupee costs (7.49% vs 6.73%); flat across caps 0.70–0.90. Only promoted survivor.
+- **Design note (deep-check finding):** NSE publishes no IV history (`data/option_chain.py`: "cannot be backfilled"), so the simulator ranks the synthetic pricing vol. `iv = rv20 × iv_rv_markup` with a constant markup is order-equivalent to ranking `rv20` within RV history, which is exactly what a live IV percentile measures once the chain recorder has accumulated enough sessions. Live wiring is now in `screener/options_scan.py` (`OptionFilterConfig.max_iv_pctile`, `OptionScanCandidate.iv_pctile_rank`, `iv_percentile_from_panel()`) and `cli.py` (`tvlab options scan --max-iv-pctile`), plus `scan_log.py` (`RECORD_COLUMNS`); default stays `None` (off) until `data/option_chain/chain_features.parquet` accumulates ≥5 sessions (currently 1 session).
+- **Validation result:**
+  - *5-name screen:* fixed-config OOS +7.52% vs +6.76% baseline, PF 2.52 vs 2.15, avg R 0.45 vs 0.34, win rate 60% vs 50%, Max DD 2.07% vs 2.27% (40 vs 48 trades; 6 better / 18 unchanged / 1 worse); survives worst-fill (7.38%) and rupee costs (7.49% vs 6.73%); flat across caps 0.70–0.90.
+  - *20-name broadened run (169 baseline OOS trades):* +2.98% vs +2.90% baseline (+2.92% vs +2.84% worst-fill), highest DSR (0.923 in 12-trial / 0.914 in 18-trial), highest PF (1.62 vs 1.52), avg R 0.23 vs 0.17, lowest EOD Max DD (1.20% vs 1.59%), 130 vs 169 trades, 15 better / 73 same / 11 worse of 99 comparable windows. On the wider universe S1's return edge shrinks to +0.08pp, so its real value is risk/drawdown/PF improvement with fewer trades rather than raw return expansion.
 - **Why it improves ROI:** avoids buying when implied vol is rich relative to its own history, not just relative to realised vol.
 - **Why it improves option picking:** filters entry by vol regime rather than a single threshold; keeps strike selection (delta-based) honest.
 
@@ -63,7 +65,7 @@ option-buying improvement proposals against the tree, before any further code wa
 - **Sweep:** added `itm65_tod_cutoff_eod` (`target_delta=0.65`, EOD hold, `max_entry_tod="13:00"`).
 - **Tests:** `test_max_entry_tod_cutoff_skips_late_signals_on_intraday_bars`, `test_max_entry_tod_ignores_daily_bars`, `test_avoid_expiry_weekday_skips_that_weekday_and_defaults_off`.
 - **Design note (deep-check finding):** the simulator synthesises DTE and has no expiry calendar, so "expiry week" cannot be derived from its data. `avoid_expiry_weekday` is an explicit caller-supplied calendar fact (e.g. the instrument's weekly expiry day) and has no sweep config until a real expiry calendar is wired (the chain panel records actual `expiry` dates). The measurable, calendar-free part is the intraday cutoff; it composes with ORB's own `max_entry_tod` (CLI default 11:30), so a 13:00 sim cutoff only bites studies whose signals reach the afternoon.
-- **Validation result:** **measured inert at 13:00** under the `indian_orb_mis` preset: every measured entry is 09:35–11:35, because ORB's own 11:30 `max_entry_tod` binds first. OOS metrics are identical to the EOD baseline. The flag works (unit tests + an early cutoff blocks entries); it simply has no room to act under this strategy. A future measurement must use a cutoff tighter than the strategy's own cut (e.g. 11:00) or a strategy with no own cut, which is a new hypothesis rather than validation of the 13:00 config.
+- **Validation result:** **measured inert at 13:00** under `indian_orb_mis` (every entry is 09:35–11:35 because ORB's own 11:30 `max_entry_tod` binds first). Round-2 tightened hypotheses on 20 names: `itm65_tod_1100_eod` measured +3.03% (+2.97% worst) vs +2.90% baseline, PF 1.59, DD 1.50%, 158 trades (6 better / 89 same / 5 worse of 100); `itm65_tod_1030_eod` degraded to +2.49%, PF 1.54, 138 trades (12 better / 74 same / 14 worse). Cutting inside ORB's own window is marginal at 11:00 and hurts at 10:30.
 - **Why it improves ROI:** theta accelerates into session close and expiry week; entry before those windows is strictly better.
 
 ### S5 — IV/RV-informed position sizing
@@ -81,11 +83,11 @@ option-buying improvement proposals against the tree, before any further code wa
 
 - **Status:** **Implemented** (2026-12-03, this session)
 - **Finding:** `run_option_study` called in-sample `full_report` with `n_trials = len(configs)`; no walk-forward windows were ever run on option configs, so no option ROI number was ever out-of-sample validated.
-- **Change:** `run_walk_forward` (`src/tvlab/backtest/walkforward.py`) now accepts `option_configs: Sequence[OptionSimConfig]` (+ `lot_map`). When given, the per-window fit/score loop switches from the strategy parameter grid to the explicit option configs: each window fits the best option config on the training slice via the new `_evaluate_option` (causal BS replay through `simulate_options`), scores it out-of-sample, and stitches the OOS curve exactly like the spot path. Added `run_option_walk_forward(...)` convenience wrapper (defaults to `default_option_sweep`).
-- **Implication fixed:** every option ROI number (including `itm65_dyn_dte_eod` / `itm65_moneyness_stop_eod`) can now be produced out-of-sample via `tvlab`-level walk-forward; DSR charged with the option trial count per window.
-- **Tests:** `tests/test_option_walkforward.py` (fit+score, trial count, best-params identity, wrapper default, honest failure on too-short data).
-- **Validation use:** the whole S1–S8 evidence table below was produced through this wrapper, with one config per run so the scored curve is fixed out-of-sample. Reproducer: `scripts/validate_option_improvements.py` (writes `output/option_wf_validation.csv`).
-- **Remaining:** actually *call* the option walk-forward from the user-facing option command / full-study path (plumbing done; CLI wiring is the follow-up if desired).
+- **Change:** `run_walk_forward` (`src/tvlab/backtest/walkforward.py`) accepts `option_configs: Sequence[OptionSimConfig]` (+ `lot_map`), and `run_option_walk_forward(...)` / `run_option_walk_forward_study(...)` expose single-symbol and equal-weight pooled OOS studies. Wired into `tvlab options --walk-forward` (with `--config-name` and `--out`) in `src/tvlab/cli.py`.
+- **Implication fixed:** every option ROI number (including `itm65_dyn_dte_eod` / `itm65_moneyness_stop_eod` / `itm65_rv_pctile_eod`) can now be produced out-of-sample via CLI (`tvlab options --walk-forward`) as well as Python API; DSR charged with the option trial count per window/table.
+- **Tests:** `tests/test_option_walkforward.py` (fit+score, trial count, best-params identity, wrapper default, honest failure on too-short data, `run_option_walk_forward_study` pooling, and CLI `--walk-forward` / `--config-name` / `--out`).
+- **Validation use:** the whole S1–S8 evidence table below was produced through this wrapper, with one config per run so the scored curve is fixed out-of-sample. Reproducer: `scripts/validate_option_improvements.py` (writes `output/option_wf_validation.csv` / `output/option_wf_validation_20.csv`).
+- **Remaining:** none for `tvlab options`; `tvlab variants` still focuses on spot setups.
 
 ### S7 — Risk-mandate stop-distance bounds unused in option sim (structural finding)
 
@@ -192,18 +194,40 @@ S1 survives realistic rupee costs and stays ahead of the baseline; S5's gain ess
 - **S8 confirms the default.** The trigger-fill default is safe; `"worst"` remains the mandatory robustness gate for future claims.
 - **No live default is flipped.** The live scanner has no IV percentile history yet (NSE cannot backfill it), so its single-point `iv_rv_ratio` veto and default-off sizing flags stay. The promoted S1 config is for option *studies* / walk-forward, where the RV history exists.
 
-**Honest limits.** Five large caps, ~24 OOS sessions, 40–48 trades, one preset, synthetic BS pricing. This is a screen, not proof, and the annualised figures are not forecasts. A cross-check on a different cached sample (Yahoo-sourced 5m, 2026-09-28 → 2026-11-26) lowered every level — baseline +2.59%, S1 +3.65%, S2 +4.63% — but preserved the ranking (S2 > S1 > S5 > baseline; S3/S4/S7 inert; S8 slightly worse). Re-run `scripts/validate_option_improvements.py` when the 5m cache grows and on a wider universe before treating the absolute numbers as durable.
+**Honest limits.** Five large caps, ~24 OOS sessions, 40–48 trades, one preset, synthetic BS pricing. This is a screen, not proof, and the annualised figures are not forecasts. A cross-check on a different cached sample (Yahoo-sourced 5m, 2026-09-28 → 2026-11-26) lowered every level — baseline +2.59%, S1 +3.65%, S2 +4.63% — but preserved the ranking (S2 > S1 > S5 > baseline; S3/S4/S7 inert; S8 slightly worse).
+
+### Round-2 broadened validation — 20 NSE names + S4/S1+S2 hypotheses (2026-12-03)
+
+Fetched via `scripts/fetch_option_validation_data.py` (20 liquid NSE F&O stocks, 3,009–3,025 5m bars each over `2026-10-05` → `2026-12-03` + 1,714 daily bias bars each) and run through `scripts/validate_option_improvements.py` (`--out output/option_wf_validation_20.csv` and `--worst --out output/option_wf_validation_20_worst.csv`, 169 baseline OOS trades across 100 symbol×window cells; `MARUTI.NS` window 3 had 0 trades under S1 / S1+S2, leaving 99 cells for those two):
+
+| Variant | S | Trigger ret | Worst ret | DSR (12t / 18t) | PF (trig / worst) | avg R | Max DD (trig / worst) | Trades | vs base (B/S/W) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `itm65_rv_dyn_dte_eod` | S1+S2 | **+3.74%** | +3.44% | 0.919 / 0.909 | 1.56 / 1.49 | **0.28** | 1.89% / 1.97% | 130 | 38 / 22 / 39 of 99 |
+| `itm65_dyn_dte_eod` | S2 | +3.68% | +3.38% | 0.894 / 0.883 | 1.47 / 1.42 | 0.22 | 2.15% / 2.23% | 169 | 33 / 24 / 43 of 100 |
+| `itm65_tod_1100_eod` | S4 (11:00) | +3.03% | +2.97% | 0.922 / 0.912 | 1.59 / 1.57 | 0.19 | 1.50% / 1.50% | 158 | 6 / 89 / 5 of 100 |
+| `itm65_rv_pctile_eod` | S1 | +2.98% | +2.92% | **0.923 / 0.914** | **1.62 / 1.60** | 0.23 | **1.20% / 1.21%** | 130 | 15 / 73 / 11 of 99 |
+| `itm65_vol_size_eod` | S5 | +2.97% | +2.91% | 0.914 / 0.904 | 1.57 / 1.55 | 0.17 | 1.39% / 1.40% | 169 | 14 / 77 / 9 of 100 |
+| `itm65_7dte_eod` (base) | — | +2.90% | +2.84% | 0.896 / 0.884 | 1.52 / 1.51 | 0.17 | 1.59% / 1.60% | 169 | — |
+| `S3 / S4(13:00) / S7` | — | +2.90% | — | 0.896 / 0.884 | 1.52 | 0.17 | 1.59% | 169 | 0 / 100 / 0 of 100 |
+| `itm65_tod_1030_eod` | S4 (10:30) | +2.49% | — | 0.892 / 0.880 | 1.54 | 0.18 | 1.36% | 138 | 12 / 74 / 14 of 100 |
+| `itm65_7dte_60m` | — | +0.42% | — | 0.485 / 0.462 | 1.13 | 0.03 | 0.97% | 169 | 39 / 17 / 44 of 100 |
+
+**Round-2 conclusions:**
+- **S1 (`itm65_rv_pctile_eod`) remains the safest option-study config, now as a risk-quality gate:** on 20 names it holds the highest PF (1.62), highest DSR, lowest EOD Max DD (1.20% vs 1.59%), and positive window balance (15 better / 11 worse) with 23% fewer trades, though its return lead over baseline narrowed to +0.08pp (+2.98% vs +2.90%).
+- **S1+S2 (`itm65_rv_dyn_dte_eod`) stays opt-in:** adding S1 to S2 improves S2's return (+3.74% vs +3.68%), PF (1.56 vs 1.47), avg R (0.28 vs 0.22), and cuts Max DD (1.89% vs 2.15%), but per-window consistency vs baseline is still ~50/50 (38 better / 39 worse), so it is not promoted over S1.
+- **S4 tightened cutoffs (`11:00` / `10:30`):** `11:00` adds +0.13pp (6 better / 5 worse — neutral), while `10:30` hurts (+2.49% < +2.90%).
+- **History limit:** Yahoo's 5m window is capped at ~60 days, so multi-quarter / multi-year OOS option validation requires a longer intraday source (e.g., Dhan or broker CSV).
 
 ---
 
 ## Consolidated implementation order (when we implement all)
 
-1. ~~**S6**~~ — walk-forward wiring for option studies — **DONE** (2026-12-03): `run_walk_forward(option_configs=...)`, `_evaluate_option`, `run_option_walk_forward`; tests in `tests/test_option_walkforward.py`; used for the validation above. CLI/full-study call sites remain optional follow-ups.
-2. ~~**S2**~~ — stop-aware dynamic DTE — **DONE** (2026-12-03); OOS-positive but not promoted (higher DD, inconsistent per window).
+1. ~~**S6**~~ — walk-forward wiring for option studies — **DONE** (2026-12-03): `run_walk_forward(option_configs=...)`, `_evaluate_option`, `run_option_walk_forward`, `run_option_walk_forward_study`, and `tvlab options --walk-forward` / `--config-name`; tests in `tests/test_option_walkforward.py`.
+2. ~~**S2**~~ — stop-aware dynamic DTE — **DONE** (2026-12-03); OOS-positive (and S1+S2 combo tested) but not promoted (higher DD, inconsistent per window).
 3. ~~**S3**~~ — moneyness-aware premium stop — **DONE** (2026-12-03); measured inert in the delta-targeted simulator.
-4. ~~**S1**~~ — IV percentile regime gate — **DONE + VALIDATED** (2026-12-03): `rv_percentile` / `_trailing_rv_history`, `OptionSimConfig.max_rv_pctile`, sweep `itm65_rv_pctile_eod`; tests in `tests/test_options_sim.py`. Only promoted survivor.
+4. ~~**S1**~~ — IV percentile regime gate — **DONE + VALIDATED** (2026-12-03): `rv_percentile` / `_trailing_rv_history`, `OptionSimConfig.max_rv_pctile`, sweep `itm65_rv_pctile_eod`, plus live wiring (`iv_percentile_from_panel`, `OptionFilterConfig.max_iv_pctile`, `--max-iv-pctile`); tests in `tests/test_options_sim.py` and `tests/test_options_scan.py`. Only promoted survivor (risk-quality gate on 20 names).
 5. ~~**S5**~~ — IV/RV-informed sizing — **DONE** (2026-12-03): `vol_regime_size_multiplier`, sim + live flags, sweep `itm65_vol_size_eod`; tests in `tests/test_options_sim.py` and `tests/test_options_scan.py`. Not promoted (S1 subsumes it; cost-fragile).
-6. ~~**S4**~~ — time-of-day / expiry-week entry filter — **DONE** (2026-12-03): `max_entry_tod` + `avoid_expiry_weekday` on `OptionSimConfig`, sweep `itm65_tod_cutoff_eod`; tests in `tests/test_options_sim.py`. Measured inert under ORB's own 11:30 cut; expiry-week sweep awaits a real expiry calendar.
+6. ~~**S4**~~ — time-of-day / expiry-week entry filter — **DONE** (2026-12-03): `max_entry_tod` + `avoid_expiry_weekday` on `OptionSimConfig`, sweeps `itm65_tod_cutoff_eod` (inert at 13:00), `itm65_tod_1100_eod` (marginal), `itm65_tod_1030_eod` (worse); tests in `tests/test_options_sim.py`. Expiry-week sweep awaits a real expiry calendar.
 7. ~~**S8**~~ — premium-stop fill-model decision — **DONE** (2026-12-03): slippage direction confirmed adverse; `premium_stop_fill="worst"` conservative bound, sweep `itm65_stop_worst_fill_eod`; test in `tests/test_options_sim.py`. Measured: bound costs ~0.13pp and preserves the ranking.
 8. ~~**S7**~~ — align option sizing with risk-mandate stop-distance bounds — **DONE** (2026-12-03): `enforce_stop_distance_bounds` on `OptionSimConfig`, sweep `itm65_stop_bounds_eod`; test in `tests/test_options_sim.py`. Measured inert on this sample; consistency guard, not an alpha filter.
 
@@ -211,10 +235,9 @@ All eight items are implemented with default-off flags preserving the baselines.
 
 Next steps, in order:
 
-1. Re-run `scripts/validate_option_improvements.py` as the 5m cache grows and on a wider NSE universe; keep the tracker's table updated. The current read is 5 symbols / ~24 OOS sessions.
-2. Wire the S6 option walk-forward into the user-facing `tvlab options` path (the plumbing exists; the command still runs the in-sample sweep).
-3. Once the chain panel has accumulated enough sessions of `atm_iv`, add the live IV-percentile gate (S1) and compare it with the current single-point `iv_rv_ratio` veto; only then consider changing a live default.
-4. If S4 is to be measured seriously, add a sweep with a cutoff tighter than the strategy's own (e.g. 11:00) or a strategy without an own cut — the 13:00 config is a no-op under `indian_orb_mis`.
+1. Accumulate `data/option_chain/chain_features.parquet` by running `tvlab chain snapshot` daily after market close (currently 1 session from `2026-11-25`; ≥5 sessions needed for warmup, 60 ideal) before turning on `--max-iv-pctile` by default on `tvlab options scan`.
+2. Re-validate S1 / S1+S2 on a multi-quarter 5m dataset once a longer-history intraday source (e.g. Dhan / broker CSV) is connected, since Yahoo caps 5m at ~60 days.
+3. Evaluate `veto_audit` against forward scan logs (`data/scan_log.jsonl`) once live scans accumulate, especially for S3 (`moneyness_aware_stop`) and live S1 (`max_iv_pctile`) where strike selection and real IV diverge from synthetic BS.
 
 Spreads / Greeks attribution (new hypothesis space) are deliberately deferred until the promoted S1 config is re-validated on a wider, longer sample.
 
@@ -222,6 +245,6 @@ Spreads / Greeks attribution (new hypothesis space) are deliberately deferred un
 
 ## Suggested live-command surface for each (so changes stay testable)
 
-- `tvlab options --premium-grid` (S3 adjacent), `tvlab options` (S2, S5, S6), `tvlab options scan` (S1, S4, S5), `tvlab variants` (S6).
-- Validation reproducer: `scripts/validate_option_improvements.py` (per-variant OOS table + `--worst` bound; writes `output/option_wf_validation.csv`).
+- `tvlab options --premium-grid` (S3 adjacent), `tvlab options --walk-forward` (S2, S5, S6), `tvlab options scan --max-iv-pctile` (S1, S4, S5), `tvlab variants` (S6).
+- Validation reproducer: `scripts/validate_option_improvements.py` (per-variant OOS table + `--worst` bound; writes `output/option_wf_validation_20.csv` / `output/option_wf_validation_20_worst.csv`) and `scripts/fetch_option_validation_data.py`.
 - Tests: `tests/test_options_sim.py`, `tests/test_options_scan.py`, `tests/test_option_chain.py`, `tests/test_signal_quality.py`, `tests/test_option_walkforward.py`.

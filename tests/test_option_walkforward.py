@@ -94,3 +94,82 @@ def test_option_walk_forward_is_not_run_when_no_config_trades():
             _cfg(), "BTC/USDT", empty, bias=None, strategy_name="ema_pullback",
             option_configs=_configs(),
         )
+
+
+def test_cli_options_walk_forward_and_config_name(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+    import tvlab.backtest.walkforward as wf_mod
+    from tvlab.cli import cli
+
+    captured = {}
+
+    def _fake_wf_study(cfg, symbols=None, source=None, configs=None, store=None,
+                       lot_map=None, include_delivery=False):
+        captured["symbols"] = symbols
+        captured["configs"] = [c.name for c in (configs or [])]
+        return pd.DataFrame([{
+            "config": configs[0].name if configs else "none",
+            "delta": 0.65,
+            "dte": 7.0,
+            "hold_bars": "EOD",
+            "iv_markup": 1.05,
+            "return_pct": 2.98,
+            "cagr_pct": 18.0,
+            "sharpe": 1.4,
+            "dsr": 0.923,
+            "profit_factor": 1.62,
+            "max_dd_pct": 1.20,
+            "trades": 130,
+            "win_rate": 0.5,
+            "avg_r": 0.23,
+            "fees": 1200.0,
+            "symbols": 1,
+            "windows": 5,
+        }])
+
+    monkeypatch.setattr(wf_mod, "run_option_walk_forward_study", _fake_wf_study)
+    out_csv = tmp_path / "wf.csv"
+    runner = CliRunner()
+    res = runner.invoke(cli, [
+        "options", "--market", "indian_equities", "--style", "intraday",
+        "--symbols", "RELIANCE.NS", "--walk-forward",
+        "--config-name", "itm65_rv_pctile_eod", "--out", str(out_csv),
+    ])
+    assert res.exit_code == 0, res.output
+    assert captured["symbols"] == ["RELIANCE.NS"]
+    assert captured["configs"] == ["itm65_rv_pctile_eod"]
+    assert "walk-forward OOS" in res.output
+    assert out_csv.exists()
+    written = pd.read_csv(out_csv)
+    assert list(written["config"]) == ["itm65_rv_pctile_eod"]
+
+    bad = runner.invoke(cli, [
+        "options", "--market", "indian_equities", "--style", "intraday",
+        "--walk-forward", "--config-name", "does_not_exist",
+    ])
+    assert bad.exit_code != 0
+    assert "no option config named" in bad.output
+
+
+def test_run_option_walk_forward_study_pools_fixed_configs():
+    from tvlab.backtest.walkforward import run_option_walk_forward_study
+
+    class _StubStore:
+        def __init__(self, frames):
+            self._frames = frames
+
+        def ohlcv(self, sym, tf, source=None):
+            return self._frames[sym]
+
+        def bias_frame(self, sym, source=None):
+            return None
+
+    frames = basket(["BTC/USDT", "ETH/USDT"], n_bars=1600, timeframe="4h")
+    cfg = _cfg().merge({"strategy.name": "ema_pullback"})
+    df = run_option_walk_forward_study(
+        cfg, symbols=["BTC/USDT", "ETH/USDT"], configs=_configs(), store=_StubStore(frames),
+    )
+    assert list(df["config"]) == ["atm_7dte", "itm65_7dte"]
+    assert set(["return_pct", "dsr", "profit_factor", "max_dd_pct", "trades", "symbols", "windows"]).issubset(df.columns)
+    assert (df["symbols"] == 2).all()
+    assert (df["windows"] > 0).all()

@@ -883,6 +883,27 @@ def default_option_sweep() -> List[OptionSimConfig]:
             target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
             max_entry_tod="13:00",
         ),
+        # S4 follow-up: the 13:00 cut is a no-op under ORB's own 11:30 cut, so
+        # these two tighten *inside* the strategy's window. They are hypotheses,
+        # not endorsements: the tracker records whichever direction they measure.
+        OptionSimConfig(
+            "itm65_tod_1100_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            max_entry_tod="11:00",
+        ),
+        OptionSimConfig(
+            "itm65_tod_1030_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            max_entry_tod="10:30",
+        ),
+        # S1+S2 combination: the validated vol-regime gate on top of stop-aware
+        # DTE. Unmeasured before the 2026-12-03 round-2 sweep; charged as its own
+        # trial like every other hypothesis.
+        OptionSimConfig(
+            "itm65_rv_dyn_dte_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            max_rv_pctile=0.80, dynamic_dte=True,
+        ),
         OptionSimConfig(
             "itm65_stop_worst_fill_eod",
             target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,

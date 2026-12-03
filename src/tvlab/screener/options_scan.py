@@ -36,8 +36,14 @@ from ..backtest.option_costs import (
     size_option_lots,
     vol_regime_size_multiplier,
 )
-from ..backtest.options_sim import bs_delta, bs_price, causal_session_rv, strike_for_delta
-from ..config import AppConfig
+from ..backtest.options_sim import (
+    bs_delta,
+    bs_price,
+    causal_session_rv,
+    rv_percentile,
+    strike_for_delta,
+)
+from ..config import REPO_ROOT, AppConfig
 from ..data.delivery import DeliveryFetch, fetch_delivery
 from ..data.dhan_chain import DhanChainAdapter
 from ..data.nse import IST
@@ -49,6 +55,7 @@ from ..data.option_chain import (
     chain_record,
     contract_expiries,
     leg_iv,
+    load_panel,
     ltp_features,
     pick_expiry,
 )
@@ -137,6 +144,13 @@ class OptionFilterConfig:
     vol_size_max: float = 1.5
     vol_size_cheap_iv_rv: float = 0.90
     vol_size_rich_iv_rv: float = 1.05
+    #: Live IV-percentile gate: veto when the current ATM IV ranks above this
+    #: fraction of the trailing daily panel history (0..1). Off by default because
+    #: NSE publishes no IV history - the panel has to accumulate sessions first,
+    #: and a warmup shortfall leaves the gate inert rather than vetoing.
+    max_iv_pctile: Optional[float] = None
+    iv_pctile_window: int = 60
+    iv_pctile_min_sessions: int = 5
 
     def effective_liquidity_floors(self, is_index: bool) -> Tuple[int, int, float]:
         """Return ``(min_volume, min_oi, max_spread_pct)`` for index vs stock contracts."""
@@ -205,6 +219,9 @@ class OptionScanCandidate:
     atm_iv: Optional[float] = None
     rv20: Optional[float] = None
     iv_rv_ratio: Optional[float] = None
+    #: Rank (0..1) of the current ATM IV within the trailing chain-panel history.
+    #: ``None`` when the gate is off or the panel has not warmed up.
+    iv_pctile_rank: Optional[float] = None
     sup_strike: Optional[float] = None
     sup_state: Optional[str] = None
     res_strike: Optional[float] = None
@@ -281,6 +298,56 @@ def _derive_wall_flow(side: int, ltp: Mapping[str, Any]) -> Optional[str]:
     if (sup_chg is not None and int(sup_chg) > 0) and pe_c > max(0, ce_c):
         return "PUT_WRITING_FLOOR"
     return "NEUTRAL"
+
+
+def iv_percentile_from_panel(
+    panel: pd.DataFrame,
+    symbol: str,
+    current_iv: Optional[float],
+    *,
+    as_of: Optional[date] = None,
+    window: int = 60,
+    min_sessions: int = 5,
+) -> Optional[float]:
+    """Rank a live ATM IV against the chain panel's recorded daily history.
+
+    The simulator's S1 gate ranks causal RV20 against its own trailing history;
+    the live equivalent ranks today's ATM IV against previous sessions' recorded
+    ``atm_iv``. The current day is excluded from the history so the rank stays
+    causal even when a snapshot for today has already been written. Returns
+    ``None`` during warmup or when the panel is unavailable, which callers treat
+    as gate-inert rather than gate-veto.
+    """
+    if panel is None or panel.empty or current_iv is None:
+        return None
+    if not {"as_of", "symbol", "atm_iv"}.issubset(panel.columns):
+        return None
+    try:
+        iv = float(current_iv)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(iv) or iv <= 0:
+        return None
+
+    wanted = str(symbol).replace(".NS", "").upper().strip()
+    syms = (
+        panel["symbol"].astype(str)
+        .str.replace(".NS", "", regex=False)
+        .str.upper().str.strip()
+    )
+    frame = panel.loc[syms == wanted, ["as_of", "atm_iv"]].copy()
+    if as_of is not None:
+        # ISO dates compare correctly as strings; excluding today keeps the rank
+        # a function of completed sessions only.
+        frame = frame[frame["as_of"].astype(str) < as_of.isoformat()]
+    frame["atm_iv"] = pd.to_numeric(frame["atm_iv"], errors="coerce")
+    history = (
+        frame.dropna(subset=["atm_iv"])
+        .groupby("as_of", as_index=False)["atm_iv"].mean()
+        .sort_values("as_of")["atm_iv"]
+        .tolist()
+    )
+    return rv_percentile(iv, history, window=window, min_periods=min_sessions)
 
 
 def _round_tick(price: float, tick: float = 0.05) -> float:
@@ -589,6 +656,9 @@ def evaluate_option_candidate(
     chain_skipped: bool = False,
     index_net_writer_bias: Optional[int] = None,
     index_intraday_side: int = 0,
+    iv_pctile_rank: Optional[float] = None,
+    chain_panel: Optional[pd.DataFrame] = None,
+    as_of: Optional[date] = None,
 ) -> OptionScanCandidate:
     """Apply all live-execution rules to one candidate and score it."""
     cfg = rules or OptionFilterConfig()
@@ -691,6 +761,9 @@ def evaluate_option_candidate(
     est_rt_cost_inr: Optional[float] = None
     cost_pct_of_prem: Optional[float] = None
     rec_lots: Optional[int] = None
+    eff_iv_pctile: Optional[float] = (
+        round(float(iv_pctile_rank), 4) if iv_pctile_rank is not None else None
+    )
 
     stop_pct = (
         premium_stop_pct_for_delta(
@@ -711,6 +784,28 @@ def evaluate_option_candidate(
             vetoes.append(f"wide_option_spread({spread:.2f}%>{eff_max_spread:.2f}%)")
         if iv_rv is not None and iv_rv > cfg.max_iv_rv_ratio:
             vetoes.append(f"iv_too_rich(iv_rv={iv_rv:.2f}>{cfg.max_iv_rv_ratio:.2f})")
+        if (
+            eff_iv_pctile is None
+            and cfg.max_iv_pctile is not None
+            and chain_panel is not None
+            and atm_iv is not None
+        ):
+            rank = iv_percentile_from_panel(
+                chain_panel,
+                symbol,
+                atm_iv,
+                as_of=as_of,
+                window=cfg.iv_pctile_window,
+                min_sessions=cfg.iv_pctile_min_sessions,
+            )
+            if rank is not None:
+                eff_iv_pctile = round(float(rank), 4)
+        if (
+            cfg.max_iv_pctile is not None
+            and eff_iv_pctile is not None
+            and eff_iv_pctile > cfg.max_iv_pctile
+        ):
+            vetoes.append(f"high_iv_pctile({eff_iv_pctile:.2f}>{cfg.max_iv_pctile:.2f})")
 
         # Rule 4b: Top-book depth floor
         if top_book_lots is not None and top_book_lots < cfg.min_top_book_lots:
@@ -818,6 +913,7 @@ def evaluate_option_candidate(
         atm_iv=atm_iv,
         rv20=round(rv20_pct, 2),
         iv_rv_ratio=iv_rv,
+        iv_pctile_rank=eff_iv_pctile,
         sup_strike=sup_k,
         sup_state=sup_st,
         res_strike=res_k,
@@ -1120,6 +1216,7 @@ def scan_live_options(
     max_workers: int = 6,
     index_net_writer_bias: Optional[int] = None,
     index_intraday_side: Optional[int] = None,
+    chain_panel: Optional[pd.DataFrame] = None,
 ) -> Tuple[List[OptionScanCandidate], Dict[str, str]]:
     """Run the 2-stage ORB/Donchian + Option-Chain screener across NSE/index symbols."""
     rules = rules or OptionFilterConfig()
@@ -1130,6 +1227,12 @@ def scan_live_options(
     )
     as_of_date = today or datetime.now(IST).date()
     engine = signal_engine.lower().strip()
+    if rules.max_iv_pctile is not None and chain_panel is None:
+        try:
+            chain_panel = load_panel(REPO_ROOT / "data" / "option_chain" / "chain_features.parquet")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("chain panel unavailable for IV percentile (%s); gate stays inert", exc)
+            chain_panel = None
 
     if symbols:
         raw_syms = [str(s).replace(".NS", "").upper() for s in symbols]
@@ -1297,6 +1400,8 @@ def scan_live_options(
                 chain_skipped=not want_chain,
                 index_net_writer_bias=idx_writer_bias,
                 index_intraday_side=idx_intraday_side,
+                chain_panel=chain_panel,
+                as_of=as_of_date,
             ))
 
     return rank_option_candidates(candidates), errors
