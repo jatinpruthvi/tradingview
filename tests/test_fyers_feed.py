@@ -11,6 +11,7 @@ from tvlab.data.fyers import (
     FyersAPIError,
     FyersCredentials,
     FyersQuoteFeed,
+    FyersRateLimitError,
     FyersSessionError,
     TokenStore,
     load_quote_feed,
@@ -99,6 +100,42 @@ def test_requests_are_chunked_to_fifty(tmp_path):
     assert [len(c.split(",")) for c in seen] == [50, 50, 20]
     assert len(quotes) == 120
     assert "NSE:SYM119-EQ" in quotes
+
+
+def test_pacing_holds_to_fifty_requests_a_minute(tmp_path, monkeypatch):
+    """Fyers Standard allows 50 requests a minute; the 51st must wait, not 429."""
+    import tvlab.data.fyers as fyers_module
+
+    feed = FyersQuoteFeed(_creds(), token_path=tmp_path / "t.json")
+    clock, slept = [1000.0], []
+
+    def fake_sleep(seconds):
+        slept.append(round(seconds, 1))
+        clock[0] += seconds
+
+    monkeypatch.setattr(fyers_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(fyers_module.time, "sleep", fake_sleep)
+    feed.min_interval_sec = 0.0
+    for _ in range(51):
+        feed._pace()
+        clock[0] += 0.01   # each request takes a moment to send
+    assert slept == [61.5]
+
+
+def test_rate_limit_retries_the_chunk_once(tmp_path):
+    """One 429 must not sink a 40-request scan: wait out the window and retry."""
+    calls = []
+
+    def request_fn(url, method, body, auth_header):
+        calls.append(url)
+        if len(calls) == 1:
+            raise FyersRateLimitError("Fyers rate limit (HTTP 429)")
+        return _ok(_entry("NSE:SBIN-EQ"))
+
+    feed = FyersQuoteFeed(_creds(), token_path=tmp_path / "t.json", request_fn=request_fn)
+    feed.tokens.access_token = "ACCESS"
+    assert feed.quote("SBIN").ltp == 105.0
+    assert len(calls) == 2
 
 
 def test_symbols_param_keeps_colon_and_comma_literal(tmp_path):

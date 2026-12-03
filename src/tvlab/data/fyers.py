@@ -61,6 +61,11 @@ REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 #: Standard plan cap; requests must be chunked to this size.
 QUOTES_PER_REQUEST = 50
 
+#: Standard plan cap on requests themselves, shared by every call. The window
+#: carries a couple of seconds of slack: the limit races at the minute boundary.
+REQUESTS_PER_MINUTE = 50
+RATE_WINDOW_SEC = 62.0
+
 #: A token file is a session, not a cache: deleting it just forces a re-login.
 DEFAULT_TOKEN_PATH = "data/cache/fyers_tokens.json"
 
@@ -73,6 +78,10 @@ SESSION_ERROR_CODES = frozenset({-8, -15, -16, -17})
 
 class FyersAPIError(DataError):
     """Raised when a Fyers endpoint rejects the session, the request or the symbol."""
+
+
+class FyersRateLimitError(FyersAPIError):
+    """The plan's request cap was hit (HTTP 429); a scan waits and retries once."""
 
 
 class FyersSessionError(FyersAPIError):
@@ -384,6 +393,7 @@ class FyersQuoteFeed:
         self.auto_refresh = bool(auto_refresh)
         self._request_fn = request_fn
         self._last_request_at = 0.0
+        self._sent: List[float] = []   # monotonic times of the last minute's requests
 
     @property
     def configured(self) -> bool:
@@ -425,7 +435,7 @@ class FyersQuoteFeed:
                     "re-run scripts/fyers_login.py."
                 ) from exc
             if exc.code == 429:
-                raise FyersAPIError(f"Fyers rate limit (HTTP 429): {msg}") from exc
+                raise FyersRateLimitError(f"Fyers rate limit (HTTP 429): {msg}") from exc
             raise FyersAPIError(f"Fyers HTTP {exc.code}: {msg}") from exc
         except urllib.error.URLError as exc:
             raise FyersAPIError(f"Fyers URL error: {exc.reason}") from exc
@@ -577,7 +587,15 @@ class FyersQuoteFeed:
         joined = urllib.parse.quote(",".join(chunk), safe=":,")
         url = f"{DATA_BASE}/quotes?symbols={joined}"
         self._pace()
-        payload = self._call(url, auth_header=self._auth_header())
+        try:
+            payload = self._call(url, auth_header=self._auth_header())
+        except FyersRateLimitError:
+            # A 2,000-name scan is 40+ requests: one 429 must not sink it.
+            log.warning("Fyers rate limit hit; waiting %.0fs and retrying the chunk",
+                        RATE_WINDOW_SEC)
+            if self._request_fn is None:
+                time.sleep(RATE_WINDOW_SEC)
+            payload = self._call(url, auth_header=self._auth_header())
         if not isinstance(payload, Mapping):
             raise FyersAPIError(f"Unexpected Fyers quotes payload: {type(payload).__name__}")
         if str(payload.get("s", "")).lower() != "ok":
@@ -590,12 +608,22 @@ class FyersQuoteFeed:
         return self.quotes([symbol]).get(to_fyers_symbol(symbol))
 
     def _pace(self) -> None:
+        """Hold to the plan's 50 requests a minute, and to ``min_interval_sec`` apart.
+
+        A 2,000-name scan is 40+ requests, so the per-minute cap, not the per-call
+        spacing, is what sets the scan's duration: ~1 minute 20 seconds.
+        """
         if self._request_fn is not None:
             return
+        now = time.monotonic()
+        self._sent = [t for t in self._sent if now - t < RATE_WINDOW_SEC]
+        if len(self._sent) >= REQUESTS_PER_MINUTE:
+            time.sleep(RATE_WINDOW_SEC - (now - self._sent[0]))
         elapsed = time.monotonic() - self._last_request_at
         if elapsed < self.min_interval_sec:
             time.sleep(self.min_interval_sec - elapsed)
         self._last_request_at = time.monotonic()
+        self._sent.append(self._last_request_at)
 
 
 def load_quote_feed(
