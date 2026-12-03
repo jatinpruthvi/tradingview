@@ -31,8 +31,10 @@ from ..backtest.option_costs import (
     ChargesConfig,
     estimate_option_rt_cost,
     minimum_viable_stop,
+    premium_stop_pct_for_delta,
     resolve_lot_size,
     size_option_lots,
+    vol_regime_size_multiplier,
 )
 from ..backtest.options_sim import bs_delta, bs_price, causal_session_rv, strike_for_delta
 from ..config import AppConfig
@@ -123,6 +125,18 @@ class OptionFilterConfig:
     max_premium_pct: float = 0.15
     charges: ChargesConfig = field(default_factory=ChargesConfig)
     include_delivery: bool = True
+    #: Moneyness-aware premium stop: rescale the flat premium-stop fraction by the
+    #: entry delta so the stop is constant in spot-equivalent terms across OTM/ITM.
+    moneyness_aware_stop: bool = False
+    #: Vol-regime sizing: scale ``risk_per_trade`` by IV/RV richness before lot
+    #: sizing (cheap vol -> ``vol_size_max``, rich vol -> ``vol_size_min``). Off by
+    #: default. Anchors are IV/RV ratios; ``max_iv_rv_ratio`` remains the hard veto,
+    #: so sizing only ever acts below that ceiling.
+    vol_regime_sizing: bool = False
+    vol_size_min: float = 0.5
+    vol_size_max: float = 1.5
+    vol_size_cheap_iv_rv: float = 0.90
+    vol_size_rich_iv_rv: float = 1.05
 
     def effective_liquidity_floors(self, is_index: bool) -> Tuple[int, int, float]:
         """Return ``(min_volume, min_oi, max_spread_pct)`` for index vs stock contracts."""
@@ -330,6 +344,13 @@ def _compute_entry_exit_plan(
     if not opt_ltp or float(opt_ltp) <= 0:
         return {**blank, "spot_entry_low": spot_low, "spot_entry_high": spot_high}
 
+    stop_pct = (
+        premium_stop_pct_for_delta(
+            float(delta or 0.0), base_pct=cfg.premium_stop_pct, ref_delta=cfg.target_delta,
+        )
+        if (cfg.moneyness_aware_stop and delta) else cfg.premium_stop_pct
+    )
+
     ltp_f = float(opt_ltp)
     tick = cfg.tick_size
     t_yrs = max(int(dte or 5), 1) / 365.0
@@ -372,7 +393,7 @@ def _compute_entry_exit_plan(
         "opt_entry_high": opt_high,
         "opt_fill_status": fill_status,
         "opt_entry_limit": entry_limit,
-        "entry_prem_stop": _round_tick(entry_limit * (1.0 - cfg.premium_stop_pct), tick),
+        "entry_prem_stop": _round_tick(entry_limit * (1.0 - stop_pct), tick),
         "entry_prem_target": _round_tick(entry_limit * cfg.premium_target_mult, tick),
     }
 
@@ -671,6 +692,13 @@ def evaluate_option_candidate(
     cost_pct_of_prem: Optional[float] = None
     rec_lots: Optional[int] = None
 
+    stop_pct = (
+        premium_stop_pct_for_delta(
+            float(opt.get("delta") or 0.0), base_pct=cfg.premium_stop_pct, ref_delta=cfg.target_delta,
+        )
+        if (cfg.moneyness_aware_stop and opt.get("delta")) else cfg.premium_stop_pct
+    )
+
     if not option:
         if side != 0 and not (chain_skipped and vetoes):
             vetoes.append("no_option_quote")
@@ -692,18 +720,29 @@ def evaluate_option_candidate(
         spread_pts = (float(ask) - float(bid)) if (bid and ask and float(ask) > float(bid)) else 0.0
         if opt_ltp and float(opt_ltp) > 0:
             viable_stop_pts = round(max(cfg.min_stop_spread_mult * spread_pts + 2.0 * cfg.tick_size, 0.0), 2)
-            hard_stop_pts = float(opt_ltp) * cfg.premium_stop_pct
+            hard_stop_pts = float(opt_ltp) * stop_pct
             if spread_pts > 0 and hard_stop_pts < viable_stop_pts:
                 vetoes.append(f"stop_inside_spread({hard_stop_pts:.2f}<{viable_stop_pts:.2f})")
 
         # Rule 4d: Statutory rupee cost drag & lot sizing
         if lot_size and lot_size > 0 and opt_ltp and float(opt_ltp) > 0:
+            risk_per_trade = cfg.risk_per_trade
+            if cfg.vol_regime_sizing:
+                # Cheap IV/RV -> size up, rich -> size down; absent IV is neutral.
+                # The IV/RV veto above still caps how rich a candidate can be.
+                risk_per_trade *= vol_regime_size_multiplier(
+                    iv_rv,
+                    cheap_at=cfg.vol_size_cheap_iv_rv,
+                    rich_at=cfg.vol_size_rich_iv_rv,
+                    min_mult=cfg.vol_size_min,
+                    max_mult=cfg.vol_size_max,
+                )
             ls_res = size_option_lots(
                 equity=cfg.capital,
                 entry_premium=float(opt_ltp),
-                premium_stop_pct=cfg.premium_stop_pct,
+                premium_stop_pct=stop_pct,
                 max_premium_pct=cfg.max_premium_pct,
-                risk_per_trade=cfg.risk_per_trade,
+                risk_per_trade=risk_per_trade,
                 lot_size=int(lot_size),
                 spread_points=spread_pts,
                 tick_size=cfg.tick_size,
@@ -720,7 +759,7 @@ def evaluate_option_candidate(
             cost_pct_of_prem = None
 
     approved = len(vetoes) == 0
-    prem_stop = round(float(opt_ltp) * (1.0 - cfg.premium_stop_pct), 2) if opt_ltp else None
+    prem_stop = round(float(opt_ltp) * (1.0 - stop_pct), 2) if opt_ltp else None
     prem_tgt = round(float(opt_ltp) * cfg.premium_target_mult, 2) if opt_ltp else None
     losing_ts = _losing_time_stop_hhmm(as_of_ist, cfg.losing_time_stop_fraction) if side != 0 else None
     plan = _compute_entry_exit_plan(

@@ -129,6 +129,31 @@ def minimum_viable_stop(spread_points: float, tick_size: float = 0.05) -> float:
     return max(2.0 * max(float(spread_points), 0.0) + 2.0 * max(float(tick_size), 0.0), 0.0)
 
 
+def premium_stop_pct_for_delta(
+    delta: float,
+    base_pct: float = 0.40,
+    ref_delta: float = 0.65,
+    min_pct: float = 0.10,
+    max_pct: float = 0.80,
+) -> float:
+    """Moneyness-aware premium stop loss fraction for a long option.
+
+    A flat fraction of premium is delta-blind. Losing 40% of premium means a very
+    different *spot* move for a low-delta (OTM) option - small premium, highly
+    nonlinear gamma - than for an ITM one. Rescaling the base fraction by
+    ``ref_delta / delta`` expresses the stop in spot-equivalent terms across
+    moneynesses, clamped to ``[min_pct, max_pct]``.
+
+    ``ref_delta`` is the strategy's target delta (the strike chosen for it); the
+    fraction the position gives up before stopping scales inversely with delta.
+    """
+    d = abs(float(delta or 0.0))
+    if d <= 0:
+        return float(base_pct)
+    pct = float(base_pct) * (float(ref_delta) / d)
+    return float(min(max(pct, float(min_pct)), float(max_pct)))
+
+
 def resolve_lot_size(
     symbol: str,
     record: Optional[Mapping[str, Any]] = None,
@@ -231,3 +256,36 @@ def size_option_lots(
         viable=True,
         reason="",
     )
+
+
+def vol_regime_size_multiplier(
+    score: Optional[float],
+    *,
+    cheap_at: float = 0.0,
+    rich_at: float = 1.0,
+    min_mult: float = 0.5,
+    max_mult: float = 1.5,
+) -> float:
+    """Position-size multiplier from a vol-richness score.
+
+    ``score`` is any monotone richness measure on a known scale: the simulator
+    passes an RV percentile rank (0..1), the live scan passes its IV/RV ratio.
+    Cheap vol (``score <= cheap_at``) gets ``max_mult``; rich vol
+    (``score >= rich_at``) gets ``min_mult``; the range in between is linear.
+
+    A missing/non-finite score (warmup, no IV quote) is neutral (1.0): sizing is
+    never changed on absent data. The multiplier scales the risk budget only -
+    the premium cap in :func:`size_option_lots` (and in the simulator's
+    ``max_premium_pct``) still binds, so a mis-set multiplier cannot breach the
+    premium mandate.
+    """
+    if score is None:
+        return 1.0
+    s = float(score)
+    if not math.isfinite(s):
+        return 1.0
+    lo, hi = float(cheap_at), float(rich_at)
+    if hi <= lo:
+        return 1.0
+    t = min(max((s - lo) / (hi - lo), 0.0), 1.0)
+    return float(max_mult) + t * (float(min_mult) - float(max_mult))

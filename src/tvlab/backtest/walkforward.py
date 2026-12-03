@@ -30,8 +30,8 @@ from __future__ import annotations
 import itertools
 import logging
 import math
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -43,6 +43,8 @@ from ..pipeline import build_strategy, effective_config
 from ..strategy.base import Strategy
 from .engine import Backtester
 from .metrics import deflated_sharpe_ratio, full_report, sharpe
+from .option_costs import resolve_lot_size
+from .options_sim import OptionSimConfig, default_option_sweep, simulate_options
 
 log = logging.getLogger(__name__)
 
@@ -316,6 +318,42 @@ def _evaluate(cfg: AppConfig, strat_cls, params: Dict[str, Any], df: pd.DataFram
     return m
 
 
+def _evaluate_option(cfg: AppConfig, strat: Strategy, opt_cfg: OptionSimConfig,
+                     df: pd.DataFrame, bias: Optional[pd.DataFrame], bpy: float,
+                     trials: int, symbol: str) -> Dict[str, Any]:
+    """Score one synthetic option-buying configuration on one data slice.
+
+    An option buyer faces gamma/theta/vega that :class:`~tvlab.backtest.engine.Backtester`
+    deliberately does not model, so an option study cannot reuse the spot evaluator:
+    the causal signals are replayed through
+    :func:`~tvlab.backtest.options_sim.simulate_options` and the resulting equity
+    curve is scored exactly like any other strategy's.
+    """
+    sig = strat.signals(df, bias)
+    res = simulate_options(
+        df, sig, cfg, opt_cfg,
+        symbol=symbol, timeframe=cfg.timeframe.execution, daily_df=bias,
+    )
+    m = full_report(res.equity, res.trades, periods_per_year=bpy,
+                    n_trials=trials, initial_capital=cfg.backtest.initial_capital)
+    m["_trials"] = trials
+    m["_equity"] = res.equity
+    m["_trades"] = res.trades
+    m["_option_config"] = opt_cfg
+    return m
+
+
+def _option_params(opt_cfg: OptionSimConfig) -> Dict[str, Any]:
+    """Identifying fields of an option config, for the per-window best-param record."""
+    return {
+        "name": opt_cfg.name,
+        "target_delta": opt_cfg.target_delta,
+        "dte_days": opt_cfg.dte_days,
+        "hold_bars": opt_cfg.max_hold_bars,
+        "iv_markup": opt_cfg.iv_rv_markup,
+    }
+
+
 def _slice_bias(bias: Optional[pd.DataFrame], idx: pd.DatetimeIndex) -> Optional[pd.DataFrame]:
     """Restrict a NATIVE higher-timeframe bias frame to one walk-forward window.
 
@@ -348,15 +386,34 @@ def run_walk_forward(
     bias: Optional[pd.DataFrame] = None,
     strategy_name: Optional[str] = None,
     max_trials: Optional[int] = None,
+    option_configs: Optional[Sequence[OptionSimConfig]] = None,
+    lot_map: Optional[Dict[str, int]] = None,
 ) -> WalkForwardResult:
-    """Fit on train, score on test, for every window. Returns the stitched OOS result."""
+    """Fit on train, score on test, for every window. Returns the stitched OOS result.
+
+    ``option_configs`` switches the search from the strategy's declared parameter
+    grid to an explicit set of synthetic option-buying configurations
+    (:class:`~tvlab.backtest.options_sim.OptionSimConfig`). The underlying signal
+    strategy is still whatever ``strategy_name`` resolves to; each window then fits
+    the best option config on its training slice and scores it out-of-sample, so
+    option studies get the same honest stitched OOS accounting - and the same
+    trial-count-deflated objective - as spot strategies.
+    """
     from ..data.store import DataStore  # local import avoids a cycle at module load
 
     strat_name = strategy_name or cfg.strategy.name
-    strat_cls = build_strategy(cfg, strat_name).__class__
     trials_cap = max_trials or cfg.walk_forward.max_trials
-    grid = param_grid(strat_cls, trials_cap)
-    n_trials = len(grid)
+    if option_configs is not None:
+        configs: Optional[List[OptionSimConfig]] = [
+            replace(c, lot_size=resolve_lot_size(symbol, lot_map=lot_map) or c.lot_size)
+            for c in option_configs
+        ]
+        n_trials = max(len(configs), 1)
+    else:
+        strat_cls = build_strategy(cfg, strat_name).__class__
+        configs = None
+        grid = param_grid(strat_cls, trials_cap)
+        n_trials = len(grid)
 
     bpy = bars_per_year(cfg.timeframe.execution, cfg.universe.market)
     wf = cfg.walk_forward
@@ -382,21 +439,39 @@ def run_walk_forward(
         min_tr = min_trades_for_window(len(train_df))
         best_score, best_params, best_train = -float("inf"), None, None
         fallback_score, fallback_params, fallback_train = -float("inf"), None, None
-        for params in grid:
-            try:
-                m = _evaluate(cfg, strat_cls, params, train_df, train_bias, bpy, n_trials)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("trial %s failed on window %d: %s", params, w.index, exc)
-                continue
-            score = objective_value(m, wf.objective, min_tr)
-            if score > best_score:
-                best_score, best_params, best_train = score, params, m
-            # graceful degradation: if nothing clears the trade floor on the
-            # configured objective, fall back to raw expectancy so the window
-            # still yields an out-of-sample measurement instead of being dropped
-            fb = objective_value(m, "expectancy", 1)
-            if fb > fallback_score:
-                fallback_score, fallback_params, fallback_train = fb, params, m
+        best_cfg: Optional[OptionSimConfig] = None
+        fallback_cfg: Optional[OptionSimConfig] = None
+
+        if configs is not None:
+            strat_win = build_strategy(cfg, strat_name)
+            for ocfg in configs:
+                try:
+                    m = _evaluate_option(cfg, strat_win, ocfg, train_df, train_bias, bpy, n_trials, symbol)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("option trial %s failed on window %d: %s", ocfg.name, w.index, exc)
+                    continue
+                score = objective_value(m, wf.objective, min_tr)
+                if score > best_score:
+                    best_score, best_params, best_train, best_cfg = score, _option_params(ocfg), m, ocfg
+                # graceful degradation: if nothing clears the trade floor on the
+                # configured objective, fall back to raw expectancy so the window
+                # still yields an out-of-sample measurement instead of being dropped
+                fb = objective_value(m, "expectancy", 1)
+                if fb > fallback_score:
+                    fallback_score, fallback_params, fallback_train, fallback_cfg = fb, _option_params(ocfg), m, ocfg
+        else:
+            for params in grid:
+                try:
+                    m = _evaluate(cfg, strat_cls, params, train_df, train_bias, bpy, n_trials)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("trial %s failed on window %d: %s", params, w.index, exc)
+                    continue
+                score = objective_value(m, wf.objective, min_tr)
+                if score > best_score:
+                    best_score, best_params, best_train = score, params, m
+                fb = objective_value(m, "expectancy", 1)
+                if fb > fallback_score:
+                    fallback_score, fallback_params, fallback_train = fb, params, m
 
         degraded = False
         if best_params is None:
@@ -404,13 +479,20 @@ def run_walk_forward(
                 log.warning("window %d: no parameter set produced any trade; skipping", w.index)
                 continue
             best_score, best_params, best_train = fallback_score, fallback_params, fallback_train
+            best_cfg = fallback_cfg
             degraded = True
             log.info("window %d: objective %r found no fit with >= %d trades; "
                      "fell back to expectancy", w.index, wf.objective, min_tr)
 
         # ---- score on test with the fitted params ONLY ----
         try:
-            test_m = _evaluate(cfg, strat_cls, best_params, test_df, test_bias, bpy, n_trials)
+            if configs is not None:
+                if best_cfg is None:
+                    log.warning("window %d: no option config produced any trade; skipping", w.index)
+                    continue
+                test_m = _evaluate_option(cfg, strat_win, best_cfg, test_df, test_bias, bpy, n_trials, symbol)
+            else:
+                test_m = _evaluate(cfg, strat_cls, best_params, test_df, test_bias, bpy, n_trials)
         except Exception as exc:  # noqa: BLE001
             log.warning("window %d: OOS evaluation failed: %s", w.index, exc)
             continue
@@ -459,6 +541,30 @@ def run_walk_forward(
         config=cfg, symbol=symbol, strategy=strat_name, windows=results,
         oos_equity=oos_equity, oos_trades=oos_trades, oos_metrics=oos_metrics,
         total_trials=n_trials * len(results), is_equity=is_equity,
+    )
+
+
+def run_option_walk_forward(
+    cfg: AppConfig,
+    symbol: str,
+    df: pd.DataFrame,
+    bias: Optional[pd.DataFrame] = None,
+    configs: Optional[Sequence[OptionSimConfig]] = None,
+    lot_map: Optional[Dict[str, int]] = None,
+    max_trials: Optional[int] = None,
+) -> WalkForwardResult:
+    """Walk-forward validation for the synthetic option-buying sweep.
+
+    The option-study equivalent of :func:`run_walk_forward`: fit the best option
+    config per window on its training slice, score it out-of-sample, stitch the
+    OOS curve. Defaults to :func:`tvlab.backtest.options_sim.default_option_sweep`
+    when no ``configs`` are supplied, so ``run_option_study``'s hypotheses get the
+    same honest out-of-sample accounting the spot strategies get.
+    """
+    return run_walk_forward(
+        cfg, symbol, df, bias=bias,
+        strategy_name=cfg.strategy.name, option_configs=configs or default_option_sweep(),
+        lot_map=lot_map, max_trials=max_trials,
     )
 
 

@@ -28,7 +28,13 @@ from ..data.base import bars_per_year
 from ..data.store import DataStore
 from ..pipeline import build_strategy
 from .metrics import full_report
-from .option_costs import ChargesConfig, CostCalculator, resolve_lot_size
+from .option_costs import (
+    ChargesConfig,
+    CostCalculator,
+    premium_stop_pct_for_delta,
+    resolve_lot_size,
+    vol_regime_size_multiplier,
+)
 
 
 # ------------------------------------------------------------ Black-Scholes
@@ -127,6 +133,80 @@ def strike_for_delta(spot: float, t_years: float, vol: float,
     return float(spot * math.exp(exponent))
 
 
+def select_dte(spot: float, stop_dist: float, rv20_frac: float,
+               safety: float = 1.5, min_dte: float = 3.0,
+               max_dte: float = 21.0) -> float:
+    """Resolve the option's DTE from the trade's own stop distance and vol.
+
+    Expected move over ``d`` days of an option whose vol is ``rv20_frac`` is
+    ``spot * rv * sqrt(d / 252)``. A long option bought with too little DTE pays
+    theta before the move arrives (and can expire worthless inside the noise);
+    bought with too much DTE bleeds theta without the delta ever repaying the cost.
+    Solving ``expected_move >= safety * stop_dist`` gives the DTE the trade
+    actually needs, clamped to a floor (cheap, fast probes) and a ceiling (avoid
+    illiquid far-dated tickets).
+
+    This is the joint DTE/strike decision made principled rather than from a
+    hand-picked grid: the strike follows from delta and DTE together
+    (:func:`strike_for_delta`), so resolving one without the other leaves the pair
+    half-chosen.
+    """
+    if spot <= 0 or stop_dist <= 0 or rv20_frac <= 0:
+        return float(min_dte)
+    dte = 252.0 * (float(safety) * float(stop_dist) / (float(spot) * float(rv20_frac))) ** 2
+    return float(min(max(dte, float(min_dte)), float(max_dte)))
+
+
+def rv_percentile(rv_now: float, history: Sequence[float], window: int = 60,
+                  min_periods: int = 5) -> Optional[float]:
+    """Percentile rank (0..1) of the current vol within its trailing history.
+
+    Used as the vol-cheapness regime gate for long-option entries: an option buyer
+    pays ``iv_rv_markup * rv20`` for an expected move, so the trade only has an
+    honest positive expectancy when the expected move is cheap relative to its own
+    history - not merely below some absolute vol floor. The rank is the fraction
+    of the trailing ``window`` history values at or below ``rv_now``.
+
+    Returns ``None`` when there is not enough history yet to rank (warmup), which
+    the caller treats as "gate inert" rather than "gate veto".
+    """
+    # ``history`` is chronological (oldest first): the window must keep the most
+    # recent observations, not the largest ones.
+    vals = [float(h) for h in (history or []) if h is not None and float(h) > 0]
+    if int(window) > 0 and len(vals) > int(window):
+        vals = vals[-int(window):]
+    if len(vals) < int(min_periods):
+        return None
+    below = sum(1.0 for v in vals if v <= float(rv_now))
+    return float(below) / float(len(vals))
+
+
+def _trailing_rv_history(rv_arr: np.ndarray, times: pd.Index, bar_i: int,
+                         window: int) -> List[float]:
+    """Trailing session-level realised vols up to the bar's own causal value.
+
+    ``causal_session_rv`` already shifted the vol series one session back, so the
+    value attached to a bar's session is built from completed prior sessions only.
+    Intraday bars of one session repeat that vol, so history is de-duplicated by
+    session date before the trailing window is taken.
+    """
+    days = _ist_session_dates(times)
+    seen = set()
+    hist_rev: List[float] = []
+    for j in range(bar_i, -1, -1):
+        key = days[j]
+        if key in seen:
+            continue
+        seen.add(key)
+        v = float(rv_arr[j])
+        if v > 0:
+            hist_rev.append(v)
+        if len(hist_rev) >= max(int(window), 1):
+            break
+    hist_rev.reverse()
+    return hist_rev
+
+
 def bs_implied_vol(
     price: float,
     spot: float,
@@ -176,6 +256,29 @@ def _ist_session_dates(index: pd.Index) -> pd.DatetimeIndex:
     if idx.tz is not None:
         idx = idx.tz_convert("Asia/Kolkata").tz_localize(None)
     return idx.normalize()
+
+
+def _tod_minutes(value: str) -> Optional[int]:
+    """Parse an ``"HH:MM"`` clock time into minutes since midnight (None if invalid)."""
+    try:
+        hh, mm = str(value).strip().split(":")
+        h, m = int(hh), int(mm)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return h * 60 + m
+
+
+def _ist_clock(ts: Any) -> tuple[int, int]:
+    """``(minutes since midnight, weekday)`` for a bar timestamp, in IST.
+
+    Naive timestamps are treated as IST, matching :func:`_ist_session_dates`.
+    """
+    t = pd.Timestamp(ts)
+    if t.tz is not None:
+        t = t.tz_convert("Asia/Kolkata")
+    return t.hour * 60 + t.minute, int(t.weekday())
 
 
 def causal_session_rv(df: pd.DataFrame, window_sessions: int = 20,
@@ -296,6 +399,51 @@ class OptionSimConfig:
     risk_per_trade: Optional[float] = None  # overrides cfg.risk.risk_per_trade when set
     min_rv20_pct: Optional[float] = None    # causal floor on trailing 20d RV%
     max_rv20_pct: Optional[float] = None    # causal ceiling on trailing 20d RV%
+    #: Moneyness-aware premium stop: rescale the flat premium-stop fraction by
+    #: ``target_delta`` so the stop is constant in spot-equivalent terms across
+    #: OTM/ITM. Off by default - the flat fraction is the baseline under test.
+    moneyness_aware_stop: bool = False
+    dynamic_dte: bool = False
+    dte_min_days: float = 3.0
+    dte_max_days: float = 21.0
+    #: Vol-cheapness regime gate: veto entry when the pricing vol's
+    #: (``iv_rv_markup * rv20``) trailing percentile rank exceeds this fraction
+    #: (0..1; 0.80 = only buy when the expected move is in the cheapest 20% of the
+    #: trailing history). ``None`` disables the gate; the absolute ``max_rv20_pct``
+    #: ceiling remains the hard backstop.
+    max_rv_pctile: Optional[float] = None
+    rv_pctile_window: int = 60
+    #: Vol-regime sizing: scale the risk budget by the entry's trailing RV
+    #: percentile rank (cheap vol -> ``vol_size_max``, rich vol ->
+    #: ``vol_size_min``). Off by default; ``max_premium_pct`` still caps the
+    #: premium actually spent, so a size-up cannot breach the premium mandate.
+    vol_regime_sizing: bool = False
+    vol_size_min: float = 0.5
+    vol_size_max: float = 1.5
+    #: Intraday entry cutoff (IST "HH:MM"): skip signal bars at or after this
+    #: time. ``None`` disables the cut. Ignored on daily bars, where time-of-day
+    #: has no meaning. Theta accelerates into the close, so this makes the cut
+    #: explicit and measurable independently of the strategy's own time filter.
+    max_entry_tod: Optional[str] = None
+    #: Weekly-expiry approximation: skip signal bars on this weekday
+    #: (0=Monday .. 4=Friday). ``None`` disables it. The simulator synthesises
+    #: DTE and has no expiry calendar, so this is a caller-supplied calendar
+    #: fact (e.g. the instrument's weekly expiry day), never a guessed default.
+    avoid_expiry_weekday: Optional[int] = None
+    #: Premium-stop fill basis. ``"trigger"`` (default) fills at the stop level
+    #: minus half-spread - a stop-market order that triggers and fills at the
+    #: level. ``"worst"`` charges the bar's intrabar option extreme as well
+    #: (``min(trigger, worst) * (1 - slip)``), the conservative bound: an edge
+    #: that disappears under "worst" was relying on the fill assumption.
+    premium_stop_fill: str = "trigger"
+    #: Carry the risk mandate's stop-distance bounds
+    #: (``cfg.risk.min_stop_distance_pct`` / ``max_stop_distance_pct``) into
+    #: option entries, rejecting the same absurdly tight/wide underlying stops the
+    #: spot sizer rejects. Off by default so prior baselines stay comparable. The
+    #: bounds apply only when the trade actually uses a finite positive underlying
+    #: stop (``use_underlying_stop`` and a real signal stop); otherwise the premium
+    #: stop governs and there is no spot distance to bound.
+    enforce_stop_distance_bounds: bool = False
 
 
 @dataclass
@@ -336,6 +484,11 @@ def simulate_options(
     rv_arr = causal_session_rv(df, window_sessions=20)
     prev_deliv, prev_deliv_q = causal_prev_delivery(df, daily_df=daily_df)
     sess_horizons = _session_horizon_bars(times, exit_sig, fallback=opt_cfg.default_eod_horizon_bars)
+    entry_cutoff = _tod_minutes(opt_cfg.max_entry_tod) if opt_cfg.max_entry_tod is not None else None
+    session_days = _ist_session_dates(times)
+    # A time-of-day cutoff only means something when there is more than one bar
+    # per session; daily bars must never be blocked by a clock rule.
+    intraday = n > 0 and session_days.nunique() < n
     fee_rate = opt_cfg.option_fee_bps / 1e4
     slip_rate = opt_cfg.option_spread_bps / 1e4
     cost_calc = CostCalculator(opt_cfg.charges) if opt_cfg.use_rupee_costs else None
@@ -365,6 +518,7 @@ def simulate_options(
     delta_entry = 0.0
     entry_horizon = opt_cfg.default_eod_horizon_bars
     entry_deliv = float("nan")
+    entry_size_mult = 1.0
 
     def _bump(reason: str) -> None:
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -372,6 +526,17 @@ def simulate_options(
     def _remaining_t(bar_i: int) -> float:
         elapsed_days = max(0.0, (times[bar_i] - times[entry_i]).total_seconds() / 86400.0)
         return max(1e-7, t_entry_yrs - elapsed_days / 365.0)
+
+    def _stop_pct() -> float:
+        # Moneyness-aware premium stop: rescale the flat fraction by the entry
+        # delta so the loss expressed in spot terms is stop-consistent across
+        # OTM/ITM. Off unless the config asks for it.
+        if opt_cfg.moneyness_aware_stop and np.isfinite(delta_entry) and abs(delta_entry) > 0:
+            return premium_stop_pct_for_delta(
+                abs(delta_entry), base_pct=opt_cfg.premium_stop_pct,
+                ref_delta=opt_cfg.target_delta,
+            )
+        return opt_cfg.premium_stop_pct
 
     def _sell_fee(proceeds: float) -> float:
         if cost_calc is not None:
@@ -384,7 +549,7 @@ def simulate_options(
         exit_fee = _sell_fee(proceeds)
         cash += proceeds - exit_fee
         pnl = proceeds - exit_fee - (contracts * entry_opt_px) - entry_fee
-        risk_budget = max(contracts * entry_opt_px * opt_cfg.premium_stop_pct, 1e-9)
+        risk_budget = max(contracts * entry_opt_px * _stop_pct(), 1e-9)
         trades.append({
             "symbol": symbol,
             "side": side,
@@ -407,6 +572,7 @@ def simulate_options(
             "bars_held": bar_i - entry_i,
             "exit_reason": reason,
             "equity_at_entry": entry_eq,
+            "size_mult": entry_size_mult,
         })
         in_pos = False
         eq_arr[bar_i] = cash
@@ -421,7 +587,7 @@ def simulate_options(
             exit_opt: Optional[float] = None
             reason = ""
 
-            prem_stop_px = entry_opt_px * (1.0 - opt_cfg.premium_stop_pct)
+            prem_stop_px = entry_opt_px * (1.0 - _stop_pct())
             prem_tgt_px = (entry_opt_px * opt_cfg.premium_target_mult
                            if opt_cfg.premium_target_mult is not None else np.inf)
 
@@ -451,7 +617,14 @@ def simulate_options(
                     exit_opt = bs_price(und_stop, strike, t_rem, iv_entry, side, opt_cfg.rate)
                     reason = "underlying_stop"
                 elif hit_prem_stop:
-                    exit_opt, reason = prem_stop_px, "premium_stop"
+                    # Fill basis is explicit: "trigger" assumes the stop order
+                    # fills at its level (then half-spread); "worst" also charges
+                    # the intrabar option extreme, so a bar that traded well
+                    # through the stop cannot be marked as a clean trigger fill.
+                    exit_opt = prem_stop_px
+                    if opt_cfg.premium_stop_fill == "worst":
+                        exit_opt = min(prem_stop_px, float(worst_opt))
+                    reason = "premium_stop"
                 elif hit_prem_tgt:
                     exit_opt, reason = prem_tgt_px, "premium_target"
 
@@ -495,6 +668,15 @@ def simulate_options(
             sig_idx = i - 1 if next_open else i
             want = 0.0 if (next_open and exit_sig[i - 1]) else sig[sig_idx]
             if want != 0:
+                if (intraday and entry_cutoff is not None) or opt_cfg.avoid_expiry_weekday is not None:
+                    sig_minutes, sig_weekday = _ist_clock(times[sig_idx])
+                    if intraday and entry_cutoff is not None and sig_minutes >= entry_cutoff:
+                        _bump("late_entry_tod")
+                        continue
+                    if (opt_cfg.avoid_expiry_weekday is not None
+                            and sig_weekday == int(opt_cfg.avoid_expiry_weekday)):
+                        _bump("expiry_weekday")
+                        continue
                 d_val = prev_deliv[sig_idx]
                 dq_val = prev_deliv_q[sig_idx]
                 if opt_cfg.max_prev_delivery_pct is not None and np.isfinite(d_val) and d_val > opt_cfg.max_prev_delivery_pct:
@@ -506,6 +688,19 @@ def simulate_options(
 
                 want_side = int(np.sign(want))
                 spot_in = o[i] if next_open else c[i]
+                if opt_cfg.enforce_stop_distance_bounds and opt_cfg.use_underlying_stop:
+                    # Carry the risk mandate into the option study: the same
+                    # absurd-tight / absurd-wide stops the spot sizer rejects must
+                    # not be sized here. A missing stop is not a distance to bound.
+                    stop_px = float(stop_in[sig_idx])
+                    if np.isfinite(stop_px) and stop_px > 0 and spot_in > 0:
+                        dist_pct = abs(spot_in - stop_px) / spot_in
+                        if dist_pct < cfg.risk.min_stop_distance_pct:
+                            _bump("stop_too_tight")
+                            continue
+                        if dist_pct > cfg.risk.max_stop_distance_pct:
+                            _bump("stop_too_wide")
+                            continue
                 rv_now = float(rv_arr[sig_idx])
                 rv_now_pct = rv_now * 100.0
                 if opt_cfg.min_rv20_pct is not None and rv_now_pct < opt_cfg.min_rv20_pct:
@@ -514,17 +709,51 @@ def simulate_options(
                 if opt_cfg.max_rv20_pct is not None and rv_now_pct > opt_cfg.max_rv20_pct:
                     _bump("high_rv20")
                     continue
+                rv_rank: Optional[float] = None
+                if opt_cfg.max_rv_pctile is not None or opt_cfg.vol_regime_sizing:
+                    # Vol-regime rank shared by the S1 gate and S5 sizing: the
+                    # option premium is markup-adjusted RV, so buying only when the
+                    # expected move is cheap relative to its own history is the same
+                    # rank as ``rv20`` within raw RV history (the markup is a
+                    # constant over time). Off unless configured; the absolute
+                    # ceiling above is the hard backstop.
+                    hist_rv = _trailing_rv_history(rv_arr, times, sig_idx, opt_cfg.rv_pctile_window)
+                    rv_rank = rv_percentile(rv_now, hist_rv)
+                if (opt_cfg.max_rv_pctile is not None and rv_rank is not None
+                        and rv_rank > opt_cfg.max_rv_pctile):
+                    _bump("high_rv_pctile")
+                    continue
                 iv = rv_now * opt_cfg.iv_rv_markup
+                dte_days = opt_cfg.dte_days
+                if opt_cfg.dynamic_dte:
+                    # The option's lifetime is a function of this trade's own risk:
+                    # expected move over the DTE must cover the stop with a safety
+                    # factor, and the strike follows from delta x DTE together.
+                    stop_px = float(stop_in[sig_idx])
+                    risk_dist = abs(spot_in - stop_px)
+                    dte_days = select_dte(
+                        spot_in, risk_dist, rv_now,
+                        safety=1.5, min_dte=opt_cfg.dte_min_days, max_dte=opt_cfg.dte_max_days,
+                    )
+                    t_entry_yrs = dte_days / 365.0
                 k = strike_for_delta(spot_in, t_entry_yrs, iv, opt_cfg.target_delta, want_side, opt_cfg.rate)
                 fair_opt = bs_price(spot_in, k, t_entry_yrs, iv, want_side, opt_cfg.rate)
                 if fair_opt < opt_cfg.min_premium:
                     _bump("premium_too_small")
                     continue
                 fill_in = fair_opt * (1.0 + slip_rate)
-                # Size by premium-at-risk, capped by max_premium_pct of equity
+                # Size by premium-at-risk, capped by max_premium_pct of equity.
+                # Vol-regime sizing scales the risk budget only; the premium cap
+                # below remains the hard mandate.
                 risk_dollars = eq_arr[i] * risk_pct
+                size_mult = 1.0
+                if opt_cfg.vol_regime_sizing:
+                    size_mult = vol_regime_size_multiplier(
+                        rv_rank, min_mult=opt_cfg.vol_size_min, max_mult=opt_cfg.vol_size_max,
+                    )
+                    risk_dollars *= size_mult
                 prem_budget = min(
-                    risk_dollars / max(opt_cfg.premium_stop_pct, 0.05),
+                    risk_dollars / max(_stop_pct(), 0.05),
                     eq_arr[i] * opt_cfg.max_premium_pct,
                 )
                 if use_lots:
@@ -560,6 +789,7 @@ def simulate_options(
                 delta_entry = bs_delta(spot_in, k, t_entry_yrs, iv, side, opt_cfg.rate)
                 entry_horizon = int(sess_horizons[i])
                 entry_deliv = float(d_val) if np.isfinite(d_val) else float("nan")
+                entry_size_mult = size_mult
 
     if in_pos:
         t_rem = _remaining_t(n - 1)
@@ -621,6 +851,47 @@ def default_option_sweep() -> List[OptionSimConfig]:
             target_delta=0.65, dte_days=5.0, max_hold_bars=None, iv_rv_markup=1.05,
             use_rupee_costs=True, risk_per_trade=0.02, max_premium_pct=0.15,
             min_rv20_pct=11.0, max_rv20_pct=22.0,
+        ),
+        OptionSimConfig(
+            "itm65_dyn_dte_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            dynamic_dte=True,
+        ),
+        OptionSimConfig(
+            "itm65_moneyness_stop_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            moneyness_aware_stop=True,
+        ),
+        OptionSimConfig(
+            # Validated survivor (docs/OPTION_SUGGESTION_TRACKER.md): on cached
+            # real NSE 5m bars this gate beat the ungated EOD baseline
+            # out-of-sample (+7.52% vs +6.76%, PF 2.52 vs 2.15, 40 vs 48 trades)
+            # and survived the worst-fill bound and rupee costs. Recommended
+            # option-study config; the dataclass default stays None so every
+            # prior baseline remains comparable.
+            "itm65_rv_pctile_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            max_rv_pctile=0.80,
+        ),
+        OptionSimConfig(
+            "itm65_vol_size_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            vol_regime_sizing=True,
+        ),
+        OptionSimConfig(
+            "itm65_tod_cutoff_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            max_entry_tod="13:00",
+        ),
+        OptionSimConfig(
+            "itm65_stop_worst_fill_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            premium_stop_fill="worst",
+        ),
+        OptionSimConfig(
+            "itm65_stop_bounds_eod",
+            target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
+            enforce_stop_distance_bounds=True,
         ),
     ]
 

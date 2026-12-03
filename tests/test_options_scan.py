@@ -722,3 +722,29 @@ def test_late_session_cutoff_and_weak_flow_index_guards():
     )
     assert clean_ce.approved is True
     assert clean_ce.wall_flow == "CALL_SHORT_COVERING"
+
+
+def test_vol_regime_sizing_scales_live_lots_and_defaults_off():
+    base = dict(
+        symbol="RELIANCE", as_of_ist="10:25", spot=1373.2,
+        or_low=1362.0, or_high=1373.8, side=1, orb_time="10:25",
+        breakout_level=1373.8, underlying_stop=1362.0, cur_r=-0.05,
+        stopped=False, htf_trend=1, index_htf_trend=1,
+        option=_good_opt(atm_iv=24.0, lot_size=10), ltp=_good_ltp(),
+    )
+    sized_rules = OptionFilterConfig(vol_regime_sizing=True)
+
+    cheap = evaluate_option_candidate(**base, rv20_pct=30.0, rules=sized_rules)  # IV/RV 0.80
+    rich = evaluate_option_candidate(**base, rv20_pct=24.0, rules=sized_rules)   # IV/RV 1.00
+    assert cheap.approved is True and rich.approved is True
+    assert cheap.recommended_lots > rich.recommended_lots
+
+    # Flag off: the same two candidates size identically - the rule is opt-in.
+    flat_cheap = evaluate_option_candidate(**base, rv20_pct=30.0)
+    flat_rich = evaluate_option_candidate(**base, rv20_pct=24.0)
+    assert flat_cheap.recommended_lots == flat_rich.recommended_lots
+
+    defaults = OptionFilterConfig()
+    assert defaults.vol_regime_sizing is False
+    assert defaults.vol_size_min == 0.5 and defaults.vol_size_max == 1.5
+    assert defaults.vol_size_cheap_iv_rv == 0.90 and defaults.vol_size_rich_iv_rv == 1.05
