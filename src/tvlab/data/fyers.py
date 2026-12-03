@@ -18,11 +18,11 @@ Standard plan)::
 
 Each symbol reports its own ``s``: ``ok`` or ``error``. A missing or dead session
 returns error codes -8 / -15 / -16 / -17 (or HTTP 401), which mean "log in again",
-not "retry". Access tokens expire daily at 06:30 IST; the refresh token lasts 15
-days and needs the trading PIN, which is why :class:`TokenStore` and
-``refresh()`` are here. With ``FYERS_PIN`` set, :class:`FyersQuoteFeed` renews an
-expired or rejected access token by itself, so the morning scan needs no manual
-login until the 15-day refresh token itself runs out.
+not "retry". Access tokens expire daily at 06:30 IST and Fyers disabled the
+refresh-token API for SEBI's retail-algo rules, so TOTP (authenticator) 2FA is the
+only unattended login: with ``FYERS_FY_ID``, ``FYERS_PIN`` and
+``FYERS_TOTP_SECRET`` set, :class:`FyersQuoteFeed` mints today's token by itself
+and the morning scan needs no browser.
 
 Credentials come from the environment (``FYERS_APP_ID`` = the full ``APPID-100``
 string, ``FYERS_SECRET_ID``, ``FYERS_PIN``) or from a ``KEY=VALUE`` file such as
@@ -32,7 +32,9 @@ the token JSON, whose default path is inside the gitignored ``data/cache/``.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -51,6 +53,9 @@ log = logging.getLogger(__name__)
 
 AUTH_BASE = "https://api-t1.fyers.in/api/v3"
 DATA_BASE = "https://api-t1.fyers.in/data"
+
+#: The login service Fyers support names for TOTP; not part of the public v3 docs.
+VAGATOR_BASE = "https://api-t2.fyers.in/vagator/v2"
 REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 
 #: Standard plan cap; requests must be chunked to this size.
@@ -74,7 +79,7 @@ class FyersSessionError(FyersAPIError):
     """The access token is dead (HTTP 401/403 or code -8/-15/-16/-17).
 
     Separated from the general error so the feed can mint a new access token with
-    the refresh token + PIN and retry once, instead of failing the whole scan.
+    TOTP + PIN and retry once, instead of failing the whole scan.
     """
 
 
@@ -84,7 +89,9 @@ class FyersCredentials:
 
     app_id: str          # full "APPID-100" string, app type included
     secret_id: str
-    pin: str = ""        # trading PIN, required only by the refresh-token flow
+    pin: str = ""        # trading PIN, needed by the TOTP login
+    fy_id: str = ""      # Fyers client id, e.g. "FAK45949" (not the app id)
+    totp_secret: str = "" # authenticator secret, base32, for the TOTP login
 
     @property
     def app_id_hash(self) -> str:
@@ -97,12 +104,20 @@ class FyersCredentials:
         app_id_env: str = "FYERS_APP_ID",
         secret_env: str = "FYERS_SECRET_ID",
         pin_env: str = "FYERS_PIN",
+        fy_id_env: str = "FYERS_FY_ID",
+        totp_env: str = "FYERS_TOTP_SECRET",
     ) -> Optional["FyersCredentials"]:
         app_id = os.getenv(app_id_env, "").strip()
         secret = os.getenv(secret_env, "").strip()
         if not app_id or not secret:
             return None
-        return cls(app_id=app_id, secret_id=secret, pin=os.getenv(pin_env, "").strip())
+        return cls(
+            app_id=app_id,
+            secret_id=secret,
+            pin=os.getenv(pin_env, "").strip(),
+            fy_id=os.getenv(fy_id_env, "").strip(),
+            totp_secret=os.getenv(totp_env, "").strip(),
+        )
 
     @classmethod
     def from_file(cls, path: str | Path, *, override: bool = False) -> Optional["FyersCredentials"]:
@@ -298,6 +313,25 @@ def _access_token(resp: Any) -> Optional[str]:
     return None
 
 
+def _b64(value: Any) -> str:
+    """Base64 of an identifier, the form the vagator login steps expect."""
+    return base64.b64encode(str(value).encode()).decode()
+
+
+def totp_code(secret: str, at: Optional[datetime] = None) -> str:
+    """RFC 6238 6-digit code from a base32 authenticator secret (stdlib only)."""
+    raw = "".join(secret.split()).upper().replace("=", "")
+    counter = int((at or datetime.now(timezone.utc)).timestamp()) // 30
+    digest = hmac.new(
+        base64.b32decode(raw + "=" * (-len(raw) % 8)),
+        counter.to_bytes(8, "big"),
+        hashlib.sha1,
+    ).digest()
+    offset = digest[-1] & 0x0F
+    number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{number % 1_000_000:06d}"
+
+
 def _quote_from_entry(entry: Mapping[str, Any]) -> Optional[Quote]:
     values = entry.get("v")
     if not isinstance(values, Mapping):
@@ -345,8 +379,8 @@ class FyersQuoteFeed:
             self.tokens.load()
         self.timeout = timeout
         self.min_interval_sec = float(min_interval_sec)
-        #: Mint a new access token from the refresh token + PIN when it is dead,
-        #: so the morning scan does not need scripts/fyers_login.py first.
+        #: Mint today's access token from TOTP + PIN when it is dead, so the
+        #: morning scan does not need scripts/fyers_login.py (nor a browser).
         self.auto_refresh = bool(auto_refresh)
         self._request_fn = request_fn
         self._last_request_at = 0.0
@@ -359,9 +393,9 @@ class FyersQuoteFeed:
     def _auth_header(self) -> str:
         if self.credentials is None or not self.tokens.access_token:
             raise FyersAPIError(
-                "No Fyers session. Set FYERS_APP_ID/FYERS_SECRET_ID/FYERS_PIN and run "
-                "`python scripts/fyers_login.py` once (tokens go to "
-                f"{self.tokens.path})."
+                "No Fyers session. Set FYERS_APP_ID/FYERS_SECRET_ID/FYERS_FY_ID/"
+                "FYERS_PIN/FYERS_TOTP_SECRET (or run `python scripts/fyers_login.py` "
+                f"once; tokens go to {self.tokens.path})."
             )
         return f"{self.credentials.app_id}:{self.tokens.access_token}"
 
@@ -386,9 +420,9 @@ class FyersQuoteFeed:
             if exc.code in (401, 403):
                 raise FyersSessionError(
                     f"Fyers session rejected (HTTP {exc.code}): {msg}. Access tokens expire "
-                    "daily at 06:30 IST; the feed refreshes one automatically when "
-                    "FYERS_PIN and a refresh token are stored, otherwise re-run "
-                    "scripts/fyers_login.py."
+                    "daily at 06:30 IST; the feed mints one automatically when "
+                    "FYERS_FY_ID, FYERS_PIN and FYERS_TOTP_SECRET are set, otherwise "
+                    "re-run scripts/fyers_login.py."
                 ) from exc
             if exc.code == 429:
                 raise FyersAPIError(f"Fyers rate limit (HTTP 429): {msg}") from exc
@@ -423,10 +457,11 @@ class FyersQuoteFeed:
     def ensure_session(self, now: Optional[datetime] = None) -> bool:
         """Renew the access token when it is missing or past its 06:30 IST expiry.
 
-        With ``FYERS_PIN`` and a stored refresh token this is the whole morning
-        login: no browser round trip, no separate login script. Returns True when a
-        token is stored afterwards; a failed refresh is logged and the stored token
-        is tried anyway, because the API decides whether it still works.
+        With ``FYERS_FY_ID`` + ``FYERS_PIN`` + ``FYERS_TOTP_SECRET`` this is the
+        whole morning login: no browser round trip, no separate login script.
+        Returns True when a token is stored afterwards; a failed login is logged
+        and the stored token is tried anyway, because the API decides whether it
+        still works.
         """
         live = self.tokens.access_token and not (
             self.auto_refresh and self.tokens.access_token_expired(now)
@@ -442,31 +477,68 @@ class FyersQuoteFeed:
         if not self.auto_refresh:
             return False
         try:
-            return self.refresh()
+            return self.login_totp()
         except FyersAPIError as exc:
-            log.warning("Fyers refresh failed: %s", exc)
+            log.warning("Fyers TOTP login failed: %s", exc)
             return False
 
-    def refresh(self) -> bool:
-        """Mint a new access token from the refresh token. ``False`` if unavailable."""
-        if self.credentials is None or not self.credentials.pin or not self.tokens.refresh_token:
+    def login_totp(self) -> bool:
+        """Mint an access token with TOTP + PIN: the daily login, without a browser.
+
+        SEBI's retail-algo rules took the refresh-token API away (Fyers answers
+        code -16 "Refresh token API is currently disabled"), so TOTP (authenticator)
+        2FA is the only unattended login. Needs the client id, the trading PIN and
+        the authenticator secret, plus TOTP enabled on the account. The vagator
+        steps are the ones Fyers support points to, not part of the public v3 docs.
+        ``False`` when unconfigured or when the token endpoint refuses.
+        """
+        creds = self.credentials
+        if creds is None or not (creds.fy_id and creds.pin and creds.totp_secret):
             return False
+        key = self._request_key("send_login_otp_v2", {"fy_id": _b64(creds.fy_id), "app_id": "2"})
+        key = self._request_key(
+            "verify_otp", {"request_key": key, "otp": totp_code(creds.totp_secret)}
+        )
+        pin_resp = self._call(
+            f"{VAGATOR_BASE}/verify_pin_v2",
+            "POST",
+            body={"request_key": key, "identity_type": "pin", "identifier": _b64(creds.pin)},
+        )
+        data = pin_resp.get("data") if isinstance(pin_resp, Mapping) else None
+        bearer = str((data or {}).get("access_token") or "")
+        if not bearer:
+            raise FyersAPIError(f"Fyers verify_pin_v2 refused: {pin_resp}")
         resp = self._call(
-            f"{AUTH_BASE}/validate-refresh-token",
+            f"{AUTH_BASE}/token",
             "POST",
             body={
-                "grant_type": "refresh_token",
-                "appIdHash": self.credentials.app_id_hash,
-                "refresh_token": self.tokens.refresh_token,
-                "pin": self.credentials.pin,
+                "fyers_id": creds.fy_id,
+                "app_id": creds.app_id.rsplit("-", 1)[0],   # the -100 app type is not part of it
+                "redirect_uri": REDIRECT_URI,
+                "appType": "100",
+                "code_challenge": "",
+                "state": "tvlab",
+                "scope": "",
+                "nonce": "",
+                "response_type": "code",
+                "create_cookie": True,
             },
+            auth_header=f"Bearer {bearer}",
         )
         token = _access_token(resp)
         if token is None:
-            log.warning("Fyers refresh returned %s", resp)
+            log.warning("Fyers TOTP login returned %s", resp)
             return False
         self.tokens.save(token)
         return True
+
+    def _request_key(self, path: str, body: Mapping[str, Any]) -> str:
+        """One vagator step, returning its ``request_key`` (raises when refused)."""
+        resp = self._call(f"{VAGATOR_BASE}/{path}", "POST", body=body)
+        key = resp.get("request_key") if isinstance(resp, Mapping) else None
+        if not key:
+            raise FyersAPIError(f"Fyers {path} refused: {resp}")
+        return str(key)
 
     # -- market data -------------------------------------------------------
     def quotes(self, symbols: Iterable[str]) -> Dict[str, Quote]:
@@ -537,8 +609,8 @@ def load_quote_feed(
     """Build a feed from the environment, optionally seeding it from ``creds.env``.
 
     ``creds_file`` defaults to ``$FYERS_CREDS_FILE`` and is optional: if it is
-    absent the environment alone is used. A missing refresh token plus an expired
-    access token surfaces as one actionable :class:`FyersAPIError` at first call.
+    absent the environment alone is used. A missing or unconfigured TOTP login
+    surfaces as one actionable :class:`FyersAPIError` at the first call.
     """
     path = creds_file or os.getenv("FYERS_CREDS_FILE", "").strip() or None
     creds = FyersCredentials.from_env()

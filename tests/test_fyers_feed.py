@@ -1,5 +1,6 @@
 """Tests for the Fyers v3 quote feed (offline: transport is injected)."""
 
+import base64
 import json
 from datetime import datetime, timezone
 
@@ -15,6 +16,7 @@ from tvlab.data.fyers import (
     load_quote_feed,
     quote_rows,
     to_fyers_symbol,
+    totp_code,
 )
 
 
@@ -36,7 +38,18 @@ def _ok(*entries):
 
 
 def _creds():
-    return FyersCredentials(app_id="APP1-100", secret_id="sec", pin="1234")
+    return FyersCredentials(app_id="APP1-100", secret_id="sec", pin="1234",
+                            fy_id="FAK45949", totp_secret="JBSWY3DPEHPK3PXP")
+
+
+def _totp_flow(token="NEW"):
+    """The four responses that mint ``token``: vagator steps, then the v3 token."""
+    return [
+        {"request_key": "K1"},
+        {"request_key": "K2"},
+        {"data": {"access_token": "BEARER"}},
+        {"s": "ok", "access_token": token},
+    ]
 
 
 def _feed(tmp_path, responses, symbols_seen=None):
@@ -125,30 +138,41 @@ def test_error_is_a_data_error(tmp_path):
     assert issubclass(FyersAPIError, DataError)
 
 
-def test_refresh_saves_only_access_token(tmp_path):
-    store = TokenStore(path=tmp_path / "tokens.json")
-    store.save("old-access", "refresh-1")
-
-    def request_fn(url, method, body, auth_header):
-        assert url.endswith("/validate-refresh-token")
-        assert body["pin"] == "1234"
-        assert body["refresh_token"] == "refresh-1"
-        return {"s": "ok", "access_token": "new-access"}
-
-    feed = FyersQuoteFeed(_creds(), tokens=store, request_fn=request_fn)
-    assert feed.refresh() is True
-    reloaded = TokenStore(path=store.path)
-    reloaded.load()
-    assert reloaded.access_token == "new-access"
-    assert reloaded.refresh_token == "refresh-1"
+def test_totp_code_matches_rfc_6238():
+    # base32 of the RFC's ASCII key "12345678901234567890"
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    # the RFC's 8-digit vectors, cut to the 6 digits authenticator apps show
+    for epoch, expected in ((59, "287082"), (1111111109, "081804"),
+                            (20000000000, "353130")):
+        assert totp_code(secret, at=datetime.fromtimestamp(epoch, timezone.utc)) == expected
 
 
-def test_refresh_without_pin_is_a_no_op(tmp_path):
-    store = TokenStore(path=tmp_path / "tokens.json")
-    store.save("a", "r")
-    feed = FyersQuoteFeed(FyersCredentials("APP1-100", "sec"), tokens=store,
-                          request_fn=lambda *a: {})
-    assert feed.refresh() is False
+def test_login_totp_mints_and_saves_a_token(tmp_path):
+    """Client id + PIN + authenticator secret -> today's access token, no browser."""
+    feed, calls = _feed(tmp_path, _totp_flow())
+    assert feed.login_totp() is True
+    assert [c["url"] for c in calls] == [
+        "https://api-t2.fyers.in/vagator/v2/send_login_otp_v2",
+        "https://api-t2.fyers.in/vagator/v2/verify_otp",
+        "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
+        "https://api-t1.fyers.in/api/v3/token",
+    ]
+    assert base64.b64decode(calls[0]["body"]["fy_id"]) == b"FAK45949"
+    assert len(calls[1]["body"]["otp"]) == 6 and calls[1]["body"]["otp"].isdigit()
+    assert base64.b64decode(calls[2]["body"]["identifier"]) == b"1234"
+    assert calls[3]["auth"] == "Bearer BEARER"
+    assert calls[3]["body"]["app_id"] == "APP1"      # the -100 app type is dropped
+    assert calls[3]["body"]["fyers_id"] == "FAK45949"
+    saved = TokenStore(path=feed.tokens.path)
+    saved.load()
+    assert saved.access_token == "NEW"
+
+
+def test_totp_login_without_the_secret_is_a_no_op(tmp_path):
+    feed, calls = _feed(tmp_path, _totp_flow())
+    feed.credentials = FyersCredentials("APP1-100", "sec", pin="1234")
+    assert feed.login_totp() is False
+    assert calls == []
 
 
 def test_access_token_expiry_is_next_0630_ist(tmp_path):
@@ -168,8 +192,8 @@ def test_unknown_mint_time_is_not_assumed_expired(tmp_path):
     assert store.access_token_expired() is False
 
 
-def test_ensure_session_renews_an_expired_access_token(tmp_path):
-    """No browser, no login script: PIN + refresh token mint a new access token."""
+def test_ensure_session_mints_a_token_with_totp(tmp_path):
+    """No browser, no login script: TOTP + PIN mint today's access token."""
     store = TokenStore(path=tmp_path / "tokens.json")
     store.save("old-access", "refresh-1")
     store.updated_at = "2026-11-30T05:00:00+00:00"
@@ -177,14 +201,13 @@ def test_ensure_session_renews_an_expired_access_token(tmp_path):
 
     def request_fn(url, method, body, auth_header):
         seen.append(url)
-        return {"s": "ok", "access_token": "new-access"}
+        return _totp_flow()[len(seen) - 1]
 
     feed = FyersQuoteFeed(_creds(), tokens=store, request_fn=request_fn)
     now = datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc)   # expired long ago
     assert feed.ensure_session(now=now) is True
-    assert seen == ["https://api-t1.fyers.in/api/v3/validate-refresh-token"]
-    assert feed.tokens.access_token == "new-access"
-    assert feed.tokens.refresh_token == "refresh-1"
+    assert len(seen) == 4 and seen[-1].endswith("/api/v3/token")
+    assert feed.tokens.access_token == "NEW"
 
 
 def test_ensure_session_skips_a_live_token(tmp_path):
@@ -199,45 +222,43 @@ def test_ensure_session_skips_a_live_token(tmp_path):
     assert feed.tokens.access_token == "fresh-access"
 
 
-def test_rejected_session_refreshes_and_retries_once(tmp_path):
-    responses = [
-        {"s": "error", "code": -16, "message": "token expired"},   # quotes -> dead
-        {"s": "ok", "access_token": "NEW"},                       # validate-refresh-token
-        _ok(_entry("NSE:SBIN-EQ")),                                 # retried quotes
-    ]
+def test_rejected_session_is_renewed_and_retried_once(tmp_path):
+    responses = [{"s": "error", "code": -16, "message": "token expired"}]   # quotes -> dead
+    responses += _totp_flow() + [_ok(_entry("NSE:SBIN-EQ"))]                    # login, retried quotes
     feed, calls = _feed(tmp_path, responses)
-    feed.tokens.refresh_token = "R1"
     quote = feed.quote("SBIN")
     assert quote.ltp == 105.0
     assert [c["url"].split("?")[0] for c in calls] == [
         "https://api-t1.fyers.in/data/quotes",
-        "https://api-t1.fyers.in/api/v3/validate-refresh-token",
+        "https://api-t2.fyers.in/vagator/v2/send_login_otp_v2",
+        "https://api-t2.fyers.in/vagator/v2/verify_otp",
+        "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
+        "https://api-t1.fyers.in/api/v3/token",
         "https://api-t1.fyers.in/data/quotes",
     ]
-    assert calls[1]["body"]["pin"] == "1234"
-    assert calls[2]["auth"] == "APP1-100:NEW"
+    assert calls[5]["auth"] == "APP1-100:NEW"
     saved = TokenStore(path=feed.tokens.path)
     saved.load()
     assert saved.access_token == "NEW"
-    assert saved.refresh_token == "R1"
 
 
 def test_retry_happens_at_most_once(tmp_path):
-    """A second rejection after the refresh must fail, not loop on the auth endpoint."""
+    """A second rejection after the TOTP login must fail, not loop on login."""
     dead = {"s": "error", "code": -17, "message": "invalid token"}
-    responses = [dead, {"s": "ok", "access_token": "NEW"}, dead]
-    feed, calls = _feed(tmp_path, responses)
-    feed.tokens.refresh_token = "R1"
+    feed, calls = _feed(tmp_path, [dead] + _totp_flow() + [dead])
     with pytest.raises(FyersAPIError, match="invalid token"):
         feed.quote("SBIN")
-    assert len(calls) == 3   # quotes, refresh, quotes - no further retry
+    assert len(calls) == 6   # quotes, 4 login steps, quotes - no further retry
 
 
-def test_session_error_is_refreshed_after_http_401(tmp_path):
+def test_http_401_is_renewed_with_totp(tmp_path):
     """The transport raises FyersSessionError for HTTP 401; quotes() renews and retries."""
+    steps = _totp_flow()[:3]
 
     def request_fn(url, method, body, auth_header):
-        if url.endswith("validate-refresh-token"):
+        if "vagator" in url:
+            return steps.pop(0)
+        if url.endswith("/api/v3/token"):
             return {"s": "ok", "access_token": "NEW"}
         if auth_header == "APP1-100:NEW":
             return _ok(_entry("NSE:SBIN-EQ"))
@@ -253,22 +274,20 @@ def test_no_auto_refresh_keeps_the_error(tmp_path):
     responses = [{"s": "error", "code": -16, "message": "token expired"}]
     feed, calls = _feed(tmp_path, responses)
     feed.auto_refresh = False
-    feed.tokens.refresh_token = "R1"
     with pytest.raises(FyersAPIError, match="token expired"):
         feed.quote("SBIN")
     assert len(calls) == 1
 
 
-def test_refresh_failure_reraises_the_session_error(tmp_path):
-    """A dead refresh token must surface the original message, not a vague one."""
+def test_failed_totp_login_reraises_the_session_error(tmp_path):
+    """A refused login must surface the original message, not a vague one."""
     def request_fn(url, method, body, auth_header):
-        if url.endswith("validate-refresh-token"):
-            return {"s": "error", "code": -15, "message": "refresh token expired"}
+        if "vagator" in url:
+            return {"status": "error", "message": "invalid totp"}
         return {"s": "error", "code": -16, "message": "token expired"}
 
     feed = FyersQuoteFeed(_creds(), token_path=tmp_path / "t.json", request_fn=request_fn)
     feed.tokens.access_token = "OLD"
-    feed.tokens.refresh_token = "R1"
     with pytest.raises(FyersAPIError, match="token expired"):
         feed.quote("SBIN")
 

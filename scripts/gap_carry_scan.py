@@ -183,11 +183,11 @@ def run_live(args: argparse.Namespace) -> None:
     if feed.credentials is None:
         sys.exit("no Fyers credentials: set FYERS_APP_ID/FYERS_SECRET_ID/FYERS_PIN, "
                  f"or write them to {args.creds_file}")
-    # Renews an access token that died at 06:30 IST; only a 15-day refresh token
-    # that has itself run out still needs the browser login.
+    # Renews an access token that died at 06:30 IST with TOTP + PIN; only a
+    # missing TOTP secret still needs the browser login.
     if not feed.ensure_session():
-        sys.exit("no Fyers session: run `python scripts/fyers_login.py --refresh` "
-                 "(or without --refresh for the first login of a 15-day cycle)")
+        sys.exit("no Fyers session: fill FYERS_FY_ID / FYERS_PIN / FYERS_TOTP_SECRET "
+                 f"in {args.creds_file}, or run `python scripts/fyers_login.py`")
 
     names = universe(source)
     now = datetime.now(IST)

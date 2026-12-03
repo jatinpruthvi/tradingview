@@ -1,27 +1,23 @@
-"""Mint a Fyers v3 session: auth code -> access + refresh token.
+"""Mint a Fyers v3 session, or prove the one on disk works.
 
-Fyers access tokens expire every day at 06:30 IST, so the live scan needs this
-run once each morning (the refresh token is good for 15 days and the trading PIN
-lets ``--refresh`` mint a new access token without a browser round trip).
+Fyers access tokens expire every day at 06:30 IST. SEBI's retail-algo rules
+disabled the refresh-token API, so ``--totp`` is the unattended login: client id +
+PIN + authenticator secret, no browser (the live scan does the same by itself).
 
-Setup, once:
+Setup, once (TOTP enabled on the account at myaccount.fyers.in):
 
     mkdir -p data/cache
-    printf 'FYERS_APP_ID=<APPID>-100\nFYERS_SECRET_ID=<secret>\nFYERS_PIN=<pin>\n' > data/cache/creds.env
+    printf 'FYERS_APP_ID=<APPID>-100\nFYERS_SECRET_ID=<secret>\nFYERS_FY_ID=<client id>\nFYERS_PIN=<pin>\nFYERS_TOTP_SECRET=<base32 secret>\n' > data/cache/creds.env
+
+Run:
+
+    python scripts/fyers_login.py --totp     # mint today's token, no browser
+    python scripts/fyers_login.py            # browser flow: prints the URL, asks for the code
+    python scripts/fyers_login.py --check    # confirm the session works, print 1 quote
 
 Before the secret is written, only the app id is needed for the clicking step:
 
     python scripts/fyers_login.py --url --app-id <APPID>
-
-Then, only when the 15-day refresh token itself dies:
-
-    python scripts/fyers_login.py --refresh        # no browser needed
-    python scripts/fyers_login.py                  # prints the URL, asks for the code
-    python scripts/fyers_login.py --check          # confirm the session works, print 1 quote
-
-The daily 06:30 IST access-token death is handled by the live scan itself: with
-``FYERS_PIN`` and a stored refresh token, ``tvlab.data.fyers`` mints a new access
-token and retries, so nothing here has to run every morning.
 
 The auth code is in the ``auth_code=`` parameter of the URL you land on after
 logging in. It is single-use and short-lived; it is not the secret, but it is
@@ -60,9 +56,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--creds-file", type=pathlib.Path,
                     default=pathlib.Path("data/cache/creds.env"),
-                    help="KEY=VALUE file with FYERS_APP_ID / FYERS_SECRET_ID / FYERS_PIN")
+                    help="KEY=VALUE file with FYERS_APP_ID / FYERS_SECRET_ID / "
+                         "FYERS_FY_ID / FYERS_PIN / FYERS_TOTP_SECRET")
     ap.add_argument("--token-path", type=pathlib.Path, default=pathlib.Path(DEFAULT_TOKEN_PATH))
-    ap.add_argument("--refresh", action="store_true", help="use the refresh token + PIN")
+    ap.add_argument("--totp", action="store_true",
+                    help="log in with the TOTP secret + PIN, no browser")
     ap.add_argument("--code", help="auth code from the redirect URL (else read from stdin)")
     ap.add_argument("--url", action="store_true", help="only print the login URL")
     ap.add_argument("--app-id",
@@ -92,13 +90,11 @@ def main() -> None:
         )
     feed = FyersQuoteFeed(creds, token_path=args.token_path)
 
-    if args.refresh:
-        if not creds.pin:
-            sys.exit("--refresh needs FYERS_PIN (the trading PIN) in the environment or creds file")
-        if not feed.refresh():
-            sys.exit("refresh failed: run the browser flow once (no --refresh) to get a new "
-                     "refresh token")
-        print(f"access token refreshed -> {args.token_path}")
+    if args.totp:
+        if not feed.login_totp():
+            sys.exit("--totp failed: write FYERS_FY_ID / FYERS_PIN / FYERS_TOTP_SECRET to "
+                     f"{args.creds_file} and enable TOTP on the account")
+        print(f"access token minted with TOTP -> {args.token_path}")
     elif not args.check:
         print("open this URL, log in, and copy the auth_code= value from the URL you land on:\n")
         print(f"  {feed.login_url()}\n")
