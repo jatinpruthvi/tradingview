@@ -1,8 +1,17 @@
 # Preset: NSE Top-500 1-week to 1-month equity delivery swing combo
 #
-# Validated across 238 liquid NIFTY 500 fundamental survivors at ~40 bp RT cost:
-#   - Design (2021-2024):   +26.2% CAGR, Sharpe 1.08, MTM DD 26.5% (537 trades)
-#   - Hold-Out (2025-2026): +20.7% CAGR, Sharpe 1.18, MTM DD 13.7% (216 trades, vs ^NSEI +8.3%)
+# The original numbers were a claim, not a committed result. Reproduced
+# 2026-12-03 on 241 liquid NIFTY 500 survivors (Yahoo adjusted daily, 40 bp
+# RT, long only) they become:
+#   - Design (2021-2024):   +14.4% total (+3.4% CAGR), Sharpe 0.28, DD -31.4% (463 trades)
+#   - Hold-Out (2025-2026): +31.6% total (+15.5% CAGR), Sharpe 1.06, DD -9.0% (221 trades)
+# The design window fails this preset's own kill criterion (>= +20% CAGR with
+# <= 27% DD): do not trade it. The hold-out net is within about 5 pp of the
+# claim; a fixed-notional / 0 bp variant matches the claim's 216 trades and
+# +20.3% vs +20.7%, so the original likely undercharged costs (report §sensitivity).
+# Trades, equity, summary and the full write-up are
+# indian_delivery_swing.{trades.csv,equity.csv,summary.json,REPORT.md} next to
+# this file. Original claim (not reproduced): +26.2% / +20.7% CAGR on 238 names.
 #
 # Combines Donchian 20d breakouts (RS Top 20% + Breadth >= 45%) with daily SMC
 # liquidity sweeps (1d sweep + BOS/CHoCH), capped at 8 slots and max 2 per sector.

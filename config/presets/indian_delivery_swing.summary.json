@@ -1,0 +1,66 @@
+{
+  "generated_at": "2026-12-03T09:02:52+00:00",
+  "source": "Yahoo daily adjusted (data/cache/delivery_swing)",
+  "universe": {
+    "watchlist": "data\\watchlists\\nifty500_delivery_weekly.json",
+    "as_of": "2026-12-02",
+    "symbols": 241,
+    "min_bars": 1400
+  },
+  "parameters": {
+    "slots": 8,
+    "sector_cap": 2,
+    "cost_bps_rt": 40.0,
+    "max_gap_pct": 1.5,
+    "size_mode": "compound",
+    "capital": 100000.0
+  },
+  "design": {
+    "total_return_pct": 14.45,
+    "cagr_pct": 3.43,
+    "max_dd_pct": -31.41,
+    "sharpe": 0.28,
+    "trades": 463,
+    "win_rate": 41.0,
+    "profit_factor": 1.06,
+    "avg_r": 0.11,
+    "avg_bars_held": 10.3,
+    "window": "design",
+    "exposure_pct": 89.8,
+    "start": "2021-01-01",
+    "end": "2024-12-31"
+  },
+  "holdout": {
+    "total_return_pct": 31.58,
+    "cagr_pct": 15.52,
+    "max_dd_pct": -8.96,
+    "sharpe": 1.06,
+    "trades": 221,
+    "win_rate": 41.6,
+    "profit_factor": 1.29,
+    "avg_r": 0.17,
+    "avg_bars_held": 10.5,
+    "window": "holdout",
+    "exposure_pct": 90.0,
+    "start": "2025-01-01",
+    "end": "2026-11-27"
+  },
+  "benchmark": {
+    "design": {
+      "name": "^NSEI",
+      "total_return_pct": 37.5,
+      "cagr_pct": 10.91,
+      "max_dd_pct": -16.47,
+      "start": "2021-12-03",
+      "end": "2024-12-30"
+    },
+    "holdout": {
+      "name": "^NSEI",
+      "total_return_pct": 7.85,
+      "cagr_pct": 4.05,
+      "max_dd_pct": -15.56,
+      "start": "2025-01-01",
+      "end": "2026-11-27"
+    }
+  }
+}

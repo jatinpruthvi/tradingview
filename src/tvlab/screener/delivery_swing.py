@@ -1,8 +1,12 @@
 """Top-500 weekly fundamental screener & 1W-1M daily delivery COMBO scanner.
 
-Validated on 238 liquid NIFTY 500 fundamental survivors across both 2021-2024
-(+26.2% CAGR, Sharpe 1.08) and the 2025-2026 hold-out (+20.7% CAGR, Sharpe 1.18,
-13.7% daily MTM drawdown) at ~40 bp round-trip cash delivery costs.
+The 238-name numbers in the original docstring were a claim, not a committed
+result. Reproduced 2026-12-03 on 241 liquid survivors at 40 bp round-trip cost
+they are +3.4% CAGR / -31.4% DD in the 2021-2024 design window and +15.5% CAGR /
+-9.0% DD in the 2025-2026 hold-out - i.e. the design fails the preset's own
+kill criterion and the hold-out claim matches this reconstruction's gross (0 bp)
+result. See ``config/presets/indian_delivery_swing.REPORT.md``; do not read this
+docstring as a validation.
 
 Two-stage weekly + daily workflow
 ---------------------------------

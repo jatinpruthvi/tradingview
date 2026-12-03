@@ -71,9 +71,9 @@ Consolidated daily schedule, commands, selection rules, and risk guardrails acro
   - `DONCHIAN_20` (`20d` high breakout, `2x ATR(14)` stop, `2.5R` target, `25d` max hold) — active **only** when `RS Top 20%` (`125d-to-5d` return) **and** market breadth `>= 45%` above `EMA(50)`.
   - `SMC_SWEEP` (`1d` liquidity sweep + BOS/CHoCH, `1.8x ATR` stop, `2.5R` target, `30d` max hold) — active in all breadth regimes.
   - Portfolio caps: `max 8` open slots, `max 2` picks per sector.
-- **Measured Backtest Baseline (`238` liquid `NIFTY 500` survivors, `~40 bp` RT delivery cost, gap-aware stops):**
-  - Design (`2021–2024`): `+148.4%` (`+26.2% CAGR`, Sharpe `1.08`, Max Daily MTM DD `26.5%`, `n=537`).
-  - Locked Hold-Out (`2025–2026`, `^NSEI = +8.3%`): `+42.6%` (`+20.7% CAGR`, Sharpe `1.18`, Max Daily MTM DD `13.7%`, `n=216`, `48.6%` win rate).
+- **Reproduced Backtest (`241` liquid `NIFTY 500` survivors, `40 bp` RT delivery cost, gap-aware stops, long only; `config/presets/indian_delivery_swing.REPORT.md`):**
+  - Design (`2021–2024`): `+14.4%` (`+3.4% CAGR`, Sharpe `0.28`, MTM DD `-31.4%`, `n=463`) — **fails the preset's own kill criterion (`>= +20% CAGR` and `<= 27% DD`), so do not trade this preset.**
+  - Hold-Out (`2025–2026`, `^NSEI = +7.9%`): `+31.6%` (`+15.5% CAGR`, Sharpe `1.06`, MTM DD `-9.0%`, `n=221`) — the claim's `+20.7%` is this reconstruction's *gross* (`0 bp`) hold-out, so the original most likely did not charge the full `40 bp`; that is a hypothesis, not a validation. The original claim was `+26.2%` design / `+20.7%` hold-out on `238` names and is not reproducible in the repository.
 
 ### D. BTST `+1%..+8%` (`docs/BTST.md`)
 - Cost-test finding: `~31 bp` cash delivery round-trip turns `+15.5 bp` average overnight capture into `-15.5 bp` net. Only inspect via `--with-btst` near `15:10–15:22 IST` if executing in **F&O Stock Futures** (`~8.2 bp` RT); skip 1-night Cash Delivery BTST.
