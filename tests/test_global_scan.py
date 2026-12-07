@@ -153,8 +153,11 @@ def test_run_global_scan_unifies_scanners_and_cli(tmp_path, monkeypatch):
         now_ist=datetime(2026, 12, 2, 16, 0, tzinfo=IST),
     )
 
-    assert len(report.index_ltp) == 2
-    assert report.index_ltp[0]["symbol"] == "NIFTY" and report.index_ltp[0]["ok"] is True
+    from tvlab.screener.options_scan import DEFAULT_INDEX_SCAN_SYMBOLS
+
+    assert len(report.index_ltp) == len(DEFAULT_INDEX_SCAN_SYMBOLS)
+    assert [r["symbol"] for r in report.index_ltp] == list(DEFAULT_INDEX_SCAN_SYMBOLS)
+    assert all(r["ok"] is True for r in report.index_ltp)
     assert report.index_ltp[0]["writer_bias_note"] == "SUPPORTS CE / CAPS PE"
     assert any(c.symbol == "S9" for c in report.delivery_selected)
     assert any(

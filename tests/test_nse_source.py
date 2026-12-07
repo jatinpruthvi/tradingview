@@ -492,3 +492,26 @@ def test_note_rate_limit_backs_off():
 def test_endpoint_constants_are_https():
     for url in (NIFTY500_CSV, ALL_INDICES, MARKET_WATCH.format(q="x"), HOLIDAY_MASTER):
         assert url.startswith("https://"), url
+
+
+def test_yahoo_retries_shorter_window_on_422_and_maps_niftynxt50():
+    assert yahoo_symbol("NIFTYNXT50") == "^NSMIDCP"
+
+    seen = []
+
+    def fetcher(url, timeout):
+        seen.append(url)
+        if len(seen) == 1:
+            raise DataError(f"HTTP 422 from {url}")
+        return json.dumps(_yahoo_payload(n=40)).encode()
+
+    src = YahooChartSource(http=Http(fetcher=fetcher, delay=0))
+    df = src.fetch_ohlcv("BANKNIFTY", "5m")
+    assert len(seen) == 2
+    q0 = _query(seen[0])
+    q1 = _query(seen[1])
+    span0 = (int(q0["period2"][0]) - int(q0["period1"][0])) / 86400
+    span1 = (int(q1["period2"][0]) - int(q1["period1"][0])) / 86400
+    assert span0 == 60
+    assert span1 == 58
+    assert len(df) == 40

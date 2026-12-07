@@ -65,8 +65,11 @@ from ..strategy.base import trend_filter
 
 log = logging.getLogger(__name__)
 
-DEFAULT_OPTION_SCAN_SYMBOLS: Tuple[str, ...] = (
-    "NIFTY",
+DEFAULT_INDEX_SCAN_SYMBOLS: Tuple[str, ...] = (
+    "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50",
+)
+
+DEFAULT_OPTION_SCAN_SYMBOLS: Tuple[str, ...] = DEFAULT_INDEX_SCAN_SYMBOLS + (
     "HDFCBANK", "RELIANCE", "INFY", "ICICIBANK", "AXISBANK",
     "TCS", "SBIN", "HINDALCO", "TATASTEEL", "BAJFINANCE",
     "M&M", "BHARTIARTL", "LT", "KOTAKBANK", "SUNPHARMA",
@@ -77,6 +80,7 @@ INDEX_YF_MAP: Dict[str, str] = {
     "BANKNIFTY": "^NSEBANK",
     "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
     "MIDCPNIFTY": "NIFTY_MID_SELECT.NS",
+    "NIFTYNXT50": "^NSMIDCP",
     "SENSEX": "^BSESN",
 }
 
@@ -1055,8 +1059,9 @@ def select_active_fo_symbols(
     *,
     store: Optional[DataStore] = None,
     nse_source: Any = None,
+    indices: Sequence[str] = ("NIFTY",),
 ) -> List[str]:
-    """Select ``NIFTY`` plus top ``top_n`` liquid NSE F&O stocks by traded value.
+    """Select ``indices`` plus top ``top_n`` liquid NSE F&O stocks by traded value.
 
     Uses a single ``market_watch('SECURITIES IN F&O')`` call and gracefully
     falls back to :data:`DEFAULT_OPTION_SCAN_SYMBOLS` if offline or blocked.
@@ -1077,17 +1082,18 @@ def select_active_fo_symbols(
             key=lambda r: float(r.get("totalTradedValue") or 0.0),
             reverse=True,
         )
-        out: List[str] = ["NIFTY"]
-        seen = {"NIFTY"}
+        out: List[str] = [str(x).replace(".NS", "").upper().strip() for x in indices if str(x).strip()]
+        seen = set(out)
+        n_idx = len(out)
         for r in ranked:
             s = str(r["symbol"]).replace(".NS", "").upper().strip()
             if not s or s in seen:
                 continue
             seen.add(s)
             out.append(s)
-            if len(out) >= 1 + int(top_n):
+            if len(out) >= n_idx + int(top_n):
                 break
-        if len(out) > 1:
+        if len(out) > n_idx:
             return out
     except Exception as exc:  # noqa: BLE001
         log.debug("active F&O list fallback (%s); using default symbols", exc)
@@ -1144,9 +1150,16 @@ def _stage1_scan_symbol(
     min_dte = rules.min_dte_index if is_idx else rules.min_dte_stock
     try:
         df5 = store.ohlcv(yf_sym, "5m", use_cache=use_cache, source=bar_src)
-        df1d = store.ohlcv(yf_sym, "1d", use_cache=use_cache, source=bar_src)
     except Exception as exc:  # noqa: BLE001
         return None, f"{type(exc).__name__}: {exc}"
+    try:
+        df1d: Optional[pd.DataFrame] = store.ohlcv(yf_sym, "1d", use_cache=use_cache, source=bar_src)
+    except Exception as exc:  # noqa: BLE001
+        # Some Yahoo index tickers (e.g. MIDCPNIFTY / NIFTY_MID_SELECT.NS) serve
+        # 5m bars cleanly while 1d returns only 1 row; fall back to neutral HTF
+        # instead of dropping the index from Stage 1.
+        log.debug("%s 1d bars unavailable (%s); continuing without daily HTF", sym, exc)
+        df1d = None
 
     idx_ist = df5.index.tz_convert(IST) if df5.index.tz is not None else df5.index
     latest_day = idx_ist.normalize().max()
@@ -1237,7 +1250,10 @@ def scan_live_options(
     if symbols:
         raw_syms = [str(s).replace(".NS", "").upper() for s in symbols]
     elif top_fo > 0 and not use_cache:
-        raw_syms = select_active_fo_symbols(cfg, top_n=top_fo, store=store, nse_source=nse_source)
+        raw_syms = select_active_fo_symbols(
+            cfg, top_n=top_fo, store=store, nse_source=nse_source,
+            indices=DEFAULT_INDEX_SCAN_SYMBOLS,
+        )
     else:
         raw_syms = list(DEFAULT_OPTION_SCAN_SYMBOLS)
 

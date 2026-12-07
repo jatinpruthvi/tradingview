@@ -3193,7 +3193,7 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
                 pcr_s,
                 bias_s,
             ])
-        _print_fitted("1. Index Chain Positioning (NIFTY / BANKNIFTY)", idx_cols, idx_rows, hint="pass --json")
+        _print_fitted("1. Index Chain Positioning (NSE Indices)", idx_cols, idx_rows, hint="pass --json")
 
     def _short_flow(wf: Optional[str]) -> str:
         return {

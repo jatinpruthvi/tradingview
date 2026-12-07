@@ -39,6 +39,7 @@ from .delivery_swing import (
     scan_delivery_swing,
 )
 from .options_scan import (
+    DEFAULT_INDEX_SCAN_SYMBOLS,
     OptionFilterConfig,
     OptionScanCandidate,
     _derive_wall_flow,
@@ -329,6 +330,7 @@ def run_global_scan(
     quote_feed: Optional[Any] = None,
     fundamentals_fetcher: Optional[Callable[..., Dict[str, FundamentalSnapshot]]] = None,
     now_ist: Optional[datetime] = None,
+    index_symbols: Optional[Sequence[str]] = None,
 ) -> GlobalScanReport:
     """Execute all live tvlab scanners once and return a unified :class:`GlobalScanReport`."""
     now = now_ist or datetime.now(IST)
@@ -337,11 +339,12 @@ def run_global_scan(
     raw_http = http or ChainHttp()
     cached_http: Any = _CachedChainHttp(raw_http)
     errors: Dict[str, str] = {}
+    idx_list = tuple(index_symbols) if index_symbols is not None else DEFAULT_INDEX_SCAN_SYMBOLS
 
-    # 1. Index Option-Chain Positioning (NIFTY & BANKNIFTY)
+    # 1. Index Option-Chain Positioning (all configured NSE indices)
     index_ltp: List[Dict[str, Any]] = []
     nifty_writer_bias: Optional[int] = None
-    for idx_sym in ("NIFTY", "BANKNIFTY"):
+    for idx_sym in idx_list:
         try:
             row = snapshot_ltp(cached_http, idx_sym, today=today, min_dte=0)
             bias_val = row.get("net_writer_bias")
@@ -362,7 +365,9 @@ def run_global_scan(
     opt_syms = (
         [str(s).replace(".NS", "").upper() for s in option_symbols]
         if option_symbols
-        else (select_active_fo_symbols(cfg_intraday, top_n=top_fo, store=st, nse_source=nse_source) if not use_cache else None)
+        else (select_active_fo_symbols(
+            cfg_intraday, top_n=top_fo, store=st, nse_source=nse_source, indices=idx_list,
+        ) if not use_cache else None)
     )
     strong_rows: List[OptionScanCandidate] = []
     weak_rows: List[OptionScanCandidate] = []

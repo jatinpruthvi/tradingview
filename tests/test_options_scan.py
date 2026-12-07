@@ -462,8 +462,9 @@ def test_top_fo_selector_and_stage2_skips_chain_on_no_signal():
         top_fo=2, nse_source=StubNse(),
         today=idx[0].date(),
     )
+    from tvlab.screener.options_scan import DEFAULT_INDEX_SCAN_SYMBOLS
     assert not errs
-    assert len(cands) == 3
+    assert len(cands) == 2 + len(DEFAULT_INDEX_SCAN_SYMBOLS)
     assert chain_calls == []
     assert all(c.vetoes == ("no_orb_signal",) for c in cands)
 
@@ -835,3 +836,53 @@ def test_cli_options_scan_max_iv_pctile_wiring(monkeypatch):
     assert res_def.exit_code == 0 and res_set.exit_code == 0
     assert captured[0].max_iv_pctile is None
     assert captured[1].max_iv_pctile == pytest.approx(0.8)
+
+
+def test_all_nse_indices_in_defaults_and_1d_fallback():
+    from tvlab.config import load_config
+    from tvlab.data.base import DataError
+    from tvlab.screener.options_scan import (
+        DEFAULT_INDEX_SCAN_SYMBOLS,
+        DEFAULT_OPTION_SCAN_SYMBOLS,
+        INDEX_YF_MAP,
+        _stage1_scan_symbol,
+        select_active_fo_symbols,
+    )
+    from tvlab.strategy import get
+
+    assert set(DEFAULT_INDEX_SCAN_SYMBOLS) == {
+        "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50",
+    }
+    for sym in DEFAULT_INDEX_SCAN_SYMBOLS:
+        assert sym in DEFAULT_OPTION_SCAN_SYMBOLS
+        assert sym in INDEX_YF_MAP
+
+    class StubNse:
+        def market_watch(self, index):
+            return [{"symbol": "RELIANCE", "series": "EQ", "totalTradedValue": 9e10}]
+
+    cfg = load_config("indian_equities", "intraday")
+    with_all = select_active_fo_symbols(
+        cfg, top_n=1, nse_source=StubNse(), indices=DEFAULT_INDEX_SCAN_SYMBOLS,
+    )
+    assert with_all == [*DEFAULT_INDEX_SCAN_SYMBOLS, "RELIANCE"]
+
+    idx5 = pd.date_range("2026-12-07 09:15", periods=10, freq="5min", tz="Asia/Kolkata")
+    df5 = pd.DataFrame({
+        "open": [100.0] * 10, "high": [101.0] * 10, "low": [99.0] * 10,
+        "close": [100.5] * 10, "volume": [1000.0] * 10,
+    }, index=idx5)
+
+    class MidcpStore:
+        def ohlcv(self, sym, tf, **kw):
+            if tf == "1d":
+                raise DataError("only 1 bars returned")
+            return df5
+
+    strat_orb = get("orb")({"session_tz": "Asia/Kolkata", "exit_tod": "15:25", "allow_short": True})
+    st, err = _stage1_scan_symbol(
+        "MIDCPNIFTY", store=MidcpStore(), strat_orb=strat_orb, strat_don=None,
+        engine="orb", source=None, use_cache=True, rules=OptionFilterConfig(),
+    )
+    assert err is None and st is not None
+    assert st["htf"] == 0 and st["df1d"] is None

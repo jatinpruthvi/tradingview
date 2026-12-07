@@ -178,6 +178,7 @@ INDIA_INDEX_SYMBOLS = {
     "BANKNIFTY": "^NSEBANK", "NIFTY BANK": "^NSEBANK",
     "SENSEX": "^BSESN", "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
     "MIDCPNIFTY": "NIFTY_MID_SELECT.NS",
+    "NIFTYNXT50": "^NSMIDCP", "NIFTY NEXT 50": "^NSMIDCP",
     "NIFTYIT": "^CNXIT", "NIFTYAUTO": "^CNXAUTO", "NIFTYPHARMA": "^CNXPHARMA",
     "NIFTYMETAL": "^CNXMETAL", "NIFTYFMCG": "^CNXFMCG", "NIFTYREALTY": "^CNXREALTY",
     "NIFTYENERGY": "^CNXENERGY", "NIFTYPSUBANK": "^CNXPSUBANK",
@@ -315,7 +316,18 @@ class YahooChartSource:
 
         y = urllib.parse.quote(yahoo_symbol(symbol, self.market), safe="^=")
         url = YAHOO_CHART.format(sym=y, iv=iv, query=query)
-        payload = self.http.get_json(url)
+        try:
+            payload = self.http.get_json(url)
+        except DataError as exc:
+            # Yahoo occasionally rejects exact boundary requests (e.g. 60d on 5m)
+            # with HTTP 422; stepping back 2 days stays inside the cap cleanly.
+            if rg is None and iv in YAHOO_MAX_DAYS and "HTTP 422" in str(exc):
+                shrunk = max(1, min(days, YAHOO_MAX_DAYS[iv]) - 2)
+                retry_url = YAHOO_CHART.format(sym=y, iv=iv, query=_period_query(shrunk, end))
+                payload = self.http.get_json(retry_url)
+                url = retry_url
+            else:
+                raise
 
         df = self._parse(payload, symbol, url)
         if self.session_filter and iv != "1d" and self.market in ("indian_equities", "india", "nse"):
