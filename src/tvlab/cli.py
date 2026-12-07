@@ -3018,16 +3018,23 @@ def _print_option_execution_plans(
             f"₹{r.opt_entry_low:,.2f}-{r.opt_entry_high:,.2f}"
             if (r.opt_entry_low is not None and r.opt_entry_high is not None) else "-"
         )
+        zone_lbl = (
+            "breakout opt zone"
+            if (r.cur_r is not None and r.cur_r < 0 and r.opt_entry_limit is not None
+                and r.opt_entry_low is not None and r.opt_entry_limit < r.opt_entry_low)
+            else "opt zone"
+        )
         spot_zone = (
             f"{r.spot_entry_low:,.2f}-{r.spot_entry_high:,.2f}"
             if (r.spot_entry_low is not None and r.spot_entry_high is not None) else "-"
         )
         flow_txt = f" | flow={r.wall_flow}" if getattr(r, "wall_flow", None) else ""
+        coa_txt = f" | COA={r.coa_regime}" if getattr(r, "coa_regime", None) else ""
         pcr_txt = f" (OI PCR={r.oi_pcr:.2f})" if getattr(r, "oi_pcr", None) is not None else ""
         console.print(
             f"  • {tier_txt}[bold]{r.symbol} {r.action}[/bold]: {c_lbl} (LTP ₹{_cell(r.option_ltp)}, Δ={_cell(r.delta)}, IV/RV={_cell(r.iv_rv_ratio)})\n"
-            f"    ENTRY: BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} (opt zone {opt_zone}, spot {spot_zone}, {r.opt_fill_status or 'unknown'}){lots_txt}\n"
-            f"    EXIT:  SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST{flow_txt}{pcr_txt}"
+            f"    ENTRY: BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} ({zone_lbl} {opt_zone}, spot {spot_zone}, {r.opt_fill_status or 'unknown'}){lots_txt}\n"
+            f"    EXIT:  SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST{flow_txt}{coa_txt}{pcr_txt}"
         )
 
 

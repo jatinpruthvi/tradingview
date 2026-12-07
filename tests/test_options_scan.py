@@ -658,6 +658,24 @@ def test_options_scan_approved_only_cli(monkeypatch):
     assert "Execution Plan (Approved):" in res_tbl.output
     assert "ENTRY:" in res_tbl.output and "EXIT:" in res_tbl.output
 
+    # When curR < 0 puts passive limit below breakout zone, label it clearly as breakout opt zone
+    dip = evaluate_option_candidate(
+        symbol="DIPOPT", as_of_ist="11:30", spot=995.0,
+        or_low=980.0, or_high=998.0, side=1, orb_time="09:40",
+        breakout_level=998.0, underlying_stop=980.0, cur_r=-0.17,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=30.0,
+        dte=22,
+        option=_good_opt(strike=990.0, ltp=48.0, bid=47.9, ask=48.1, atm_iv=20.0),
+        ltp=_good_ltp(),
+    )
+    assert dip.approved is True
+    monkeypatch.setattr(oscan, "scan_live_options", lambda *a, **kw: ([dip], {}))
+    res_dip = runner.invoke(cli, ["options", "scan", "--symbols", "DIPOPT", "--cached", "--no-log", "--approved-only"])
+    assert res_dip.exit_code == 0, res_dip.output
+    flat_out = " ".join(res_dip.output.split())
+    assert "breakout opt zone" in flat_out
+    assert "COA=" in flat_out
+
 
 def test_late_session_cutoff_and_weak_flow_index_guards():
     weak = OptionFilterConfig.weak()
