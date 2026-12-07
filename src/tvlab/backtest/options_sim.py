@@ -120,6 +120,62 @@ def bs_delta(spot: float, strike: float, t_years: float, vol: float,
     return nd1 if side > 0 else (nd1 - 1.0)
 
 
+def bs_greeks(spot: float, strike: float, t_years: float, vol: float,
+              side: int, rate: float = 0.065) -> Dict[str, float]:
+    """Black-Scholes price and Greeks (theta per year, vega per 1.00 vol)."""
+    px = bs_price(spot, strike, t_years, vol, side, rate)
+    delta = bs_delta(spot, strike, t_years, vol, side, rate)
+    if t_years <= 1e-7 or vol <= 1e-6 or spot <= 0 or strike <= 0:
+        return {"price": px, "delta": delta, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
+    sqrt_t = math.sqrt(t_years)
+    v_sqrt_t = vol * sqrt_t
+    d1 = (math.log(spot / strike) + (rate + 0.5 * vol * vol) * t_years) / v_sqrt_t
+    d2 = d1 - v_sqrt_t
+    pdf_d1 = _INV_SQRT_2PI * math.exp(-0.5 * d1 * d1)
+    disc = math.exp(-rate * t_years)
+    gamma = pdf_d1 / (spot * v_sqrt_t)
+    vega = spot * pdf_d1 * sqrt_t
+    if side > 0:
+        theta = -(spot * pdf_d1 * vol) / (2.0 * sqrt_t) - rate * strike * disc * norm_cdf(d2)
+    else:
+        theta = -(spot * pdf_d1 * vol) / (2.0 * sqrt_t) + rate * strike * disc * norm_cdf(-d2)
+    return {"price": px, "delta": delta, "gamma": gamma, "theta": theta, "vega": vega}
+
+
+def _position_px(
+    spot: float,
+    long_strike: float,
+    short_strike: Optional[float],
+    t_years: float,
+    vol: float,
+    side: int,
+    rate: float = 0.065,
+) -> tuple[float, float, float]:
+    """Net fair value and leg values ``(net, long_leg, short_leg)``."""
+    long_px = bs_price(spot, long_strike, t_years, vol, side, rate)
+    if short_strike is None:
+        return long_px, long_px, 0.0
+    short_px = bs_price(spot, short_strike, t_years, vol, side, rate)
+    return max(0.0, long_px - short_px), long_px, short_px
+
+
+def _position_greeks(
+    spot: float,
+    long_strike: float,
+    short_strike: Optional[float],
+    t_years: float,
+    vol: float,
+    side: int,
+    rate: float = 0.065,
+) -> Dict[str, float]:
+    """Net Black-Scholes Greeks for a single option or vertical debit spread."""
+    lg = bs_greeks(spot, long_strike, t_years, vol, side, rate)
+    if short_strike is None:
+        return lg
+    sg = bs_greeks(spot, short_strike, t_years, vol, side, rate)
+    return {k: lg[k] - sg[k] for k in ("price", "delta", "gamma", "theta", "vega")}
+
+
 def strike_for_delta(spot: float, t_years: float, vol: float,
                      target_abs_delta: float, side: int,
                      rate: float = 0.065) -> float:
@@ -375,6 +431,10 @@ class OptionSimConfig:
 
     name: str = "atm_7dte"
     target_delta: float = 0.55       # 0.50 ATM, 0.65 1-ITM, 0.30 OTM
+    #: Optional OTM short leg abs-delta for a vertical debit spread (e.g. 0.30
+    #: with target_delta=0.65 buys the 0.65-delta leg and sells the 0.30-delta
+    #: wing). ``None`` (default) simulates a single long option.
+    short_delta: Optional[float] = None
     dte_days: float = 7.0            # days to expiry at entry
     iv_rv_markup: float = 1.05       # implied vol = iv_rv_markup * causal_rv20
     rate: float = 0.065              # risk-free rate
@@ -505,6 +565,7 @@ def simulate_options(
     in_pos = False
     side = 0
     strike = 0.0
+    short_strike: Optional[float] = None
     iv_entry = 0.0
     rv_entry = 0.18
     t_entry_yrs = opt_cfg.dte_days / 365.0
@@ -519,6 +580,13 @@ def simulate_options(
     entry_horizon = opt_cfg.default_eod_horizon_bars
     entry_deliv = float("nan")
     entry_size_mult = 1.0
+    prev_spot = 0.0
+    prev_t_rem = 0.0
+    delta_pnl = 0.0
+    gamma_pnl = 0.0
+    theta_pnl = 0.0
+    vega_pnl = 0.0
+    entry_slip = 0.0
 
     def _bump(reason: str) -> None:
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -543,13 +611,21 @@ def simulate_options(
             return cost_calc.sell_cost(proceeds).total
         return proceeds * fee_rate
 
-    def _record_exit(bar_i: int, fill_px: float, reason: str) -> None:
+    def _record_exit(bar_i: int, fill_px: float, reason: str,
+                     fair_exit_px: Optional[float] = None,
+                     exit_fee_override: Optional[float] = None) -> None:
         nonlocal cash, in_pos
         proceeds = contracts * fill_px
-        exit_fee = _sell_fee(proceeds)
+        exit_fee = exit_fee_override if exit_fee_override is not None else _sell_fee(proceeds)
         cash += proceeds - exit_fee
         pnl = proceeds - exit_fee - (contracts * entry_opt_px) - entry_fee
         risk_budget = max(contracts * entry_opt_px * _stop_pct(), 1e-9)
+        exit_slip = (
+            contracts * max(0.0, float(fair_exit_px) - fill_px)
+            if fair_exit_px is not None else 0.0
+        )
+        cost_drag = -(entry_slip + exit_slip + entry_fee + exit_fee)
+        residual_pnl = pnl - (delta_pnl + gamma_pnl + theta_pnl + vega_pnl + cost_drag)
         trades.append({
             "symbol": symbol,
             "side": side,
@@ -559,6 +635,7 @@ def simulate_options(
             "entry_spot": entry_spot,
             "exit_spot": c[bar_i],
             "strike": strike,
+            "short_strike": short_strike,
             "delta_entry": delta_entry,
             "iv": iv_entry,
             "prev_delivery_pct": entry_deliv,
@@ -573,6 +650,12 @@ def simulate_options(
             "exit_reason": reason,
             "equity_at_entry": entry_eq,
             "size_mult": entry_size_mult,
+            "delta_pnl": delta_pnl,
+            "gamma_pnl": gamma_pnl,
+            "theta_pnl": theta_pnl,
+            "vega_pnl": vega_pnl,
+            "cost_drag": cost_drag,
+            "residual_pnl": residual_pnl,
         })
         in_pos = False
         eq_arr[bar_i] = cash
@@ -580,7 +663,7 @@ def simulate_options(
     for i in range(n):
         if in_pos:
             t_rem = _remaining_t(i)
-            mark_px = bs_price(c[i], strike, t_rem, iv_entry, side, opt_cfg.rate)
+            mark_px, _, _ = _position_px(c[i], strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
             eq_arr[i] = cash + contracts * mark_px
 
             # ---- check exit conditions (pessimistic intrabar ordering) -----
@@ -592,7 +675,7 @@ def simulate_options(
                            if opt_cfg.premium_target_mult is not None else np.inf)
 
             # 1. Gap at open through underlying stop or premium stop
-            open_opt = bs_price(o[i], strike, t_rem, iv_entry, side, opt_cfg.rate)
+            open_opt, _, _ = _position_px(o[i], strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
             if opt_cfg.use_underlying_stop and np.isfinite(und_stop):
                 if (side > 0 and o[i] <= und_stop) or (side < 0 and o[i] >= und_stop):
                     exit_opt, reason = open_opt, "underlying_stop_gap"
@@ -603,8 +686,8 @@ def simulate_options(
             if exit_opt is None:
                 worst_spot = l[i] if side > 0 else h[i]
                 best_spot = h[i] if side > 0 else l[i]
-                worst_opt = bs_price(worst_spot, strike, t_rem, iv_entry, side, opt_cfg.rate)
-                best_opt = bs_price(best_spot, strike, t_rem, iv_entry, side, opt_cfg.rate)
+                worst_opt, _, _ = _position_px(worst_spot, strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
+                best_opt, _, _ = _position_px(best_spot, strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
 
                 hit_und = (
                     opt_cfg.use_underlying_stop and np.isfinite(und_stop)
@@ -614,7 +697,7 @@ def simulate_options(
                 hit_prem_tgt = np.isfinite(prem_tgt_px) and best_opt >= prem_tgt_px
 
                 if hit_und:
-                    exit_opt = bs_price(und_stop, strike, t_rem, iv_entry, side, opt_cfg.rate)
+                    exit_opt, _, _ = _position_px(und_stop, strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
                     reason = "underlying_stop"
                 elif hit_prem_stop:
                     # Fill basis is explicit: "trigger" assumes the stop order
@@ -650,16 +733,50 @@ def simulate_options(
             ):
                 rem_bars = max(int(horizon) - bars_held, 0)
                 exp_spot_move = c[i] * rv_entry * math.sqrt(rem_bars / max(bpy, 252.0))
-                delta_now = abs(bs_delta(c[i], strike, t_rem, iv_entry, side, opt_cfg.rate))
+                delta_now = abs(_position_greeks(c[i], strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)["delta"])
                 if (prem_tgt_px - mark_px) > 1.5 * delta_now * exp_spot_move:
                     exit_opt, reason = mark_px, "vol_time_stop"
             if exit_opt is None and opt_cfg.max_hold_bars is not None and bars_held >= opt_cfg.max_hold_bars:
                 exit_opt, reason = mark_px, "time_exit"
 
+            attr_spot = c[i]
             if exit_opt is not None:
-                # Apply adverse option spread + fees on exit (except limit target gets 0 slip)
-                fill_px = float(exit_opt) if reason == "premium_target" else max(0.01, float(exit_opt) * (1.0 - slip_rate))
-                _record_exit(i, fill_px, reason)
+                if reason == "underlying_stop":
+                    attr_spot = float(und_stop)
+                elif reason in ("underlying_stop_gap", "premium_stop_gap"):
+                    attr_spot = float(o[i])
+            g_prev = _position_greeks(prev_spot, strike, short_strike, prev_t_rem, iv_entry, side, opt_cfg.rate)
+            ds = attr_spot - prev_spot
+            dt = max(0.0, prev_t_rem - t_rem)
+            delta_pnl += contracts * g_prev["delta"] * ds
+            gamma_pnl += contracts * 0.5 * g_prev["gamma"] * (ds ** 2)
+            theta_pnl += contracts * g_prev["theta"] * dt
+            prev_spot, prev_t_rem = attr_spot, t_rem
+
+            if exit_opt is not None:
+                if short_strike is None:
+                    fill_px = (
+                        float(exit_opt) if reason == "premium_target"
+                        else max(0.01, float(exit_opt) * (1.0 - slip_rate))
+                    )
+                    _record_exit(i, fill_px, reason, fair_exit_px=float(exit_opt))
+                else:
+                    _, exit_long_fair, exit_short_fair = _position_px(
+                        attr_spot, strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate,
+                    )
+                    fill_px = (
+                        float(exit_opt) if reason == "premium_target"
+                        else max(0.01, float(exit_opt) - (exit_long_fair + exit_short_fair) * slip_rate)
+                    )
+                    if cost_calc is not None:
+                        ex_fee = (
+                            cost_calc.sell_cost(contracts * exit_long_fair).total
+                            + cost_calc.buy_cost(contracts * exit_short_fair).total
+                        )
+                    else:
+                        ex_fee = contracts * (exit_long_fair + exit_short_fair) * fee_rate
+                    _record_exit(i, fill_px, reason, fair_exit_px=float(exit_opt),
+                                 exit_fee_override=ex_fee)
         else:
             eq_arr[i] = cash
 
@@ -737,11 +854,29 @@ def simulate_options(
                     )
                     t_entry_yrs = dte_days / 365.0
                 k = strike_for_delta(spot_in, t_entry_yrs, iv, opt_cfg.target_delta, want_side, opt_cfg.rate)
-                fair_opt = bs_price(spot_in, k, t_entry_yrs, iv, want_side, opt_cfg.rate)
+                k_short: Optional[float] = None
+                if opt_cfg.short_delta is not None:
+                    if not (0.0 < float(opt_cfg.short_delta) < float(opt_cfg.target_delta)):
+                        _bump("invalid_spread_strikes")
+                        continue
+                    k_short = strike_for_delta(
+                        spot_in, t_entry_yrs, iv, float(opt_cfg.short_delta), want_side, opt_cfg.rate,
+                    )
+                    valid_wing = (want_side > 0 and k_short > k) or (want_side < 0 and k_short < k)
+                    if not valid_wing:
+                        _bump("invalid_spread_strikes")
+                        continue
+                fair_opt, long_fair, short_fair = _position_px(
+                    spot_in, k, k_short, t_entry_yrs, iv, want_side, opt_cfg.rate,
+                )
                 if fair_opt < opt_cfg.min_premium:
                     _bump("premium_too_small")
                     continue
-                fill_in = fair_opt * (1.0 + slip_rate)
+                fill_in = (
+                    fair_opt * (1.0 + slip_rate)
+                    if k_short is None
+                    else fair_opt + (long_fair + short_fair) * slip_rate
+                )
                 # Size by premium-at-risk, capped by max_premium_pct of equity.
                 # Vol-regime sizing scales the risk budget only; the premium cap
                 # below remains the hard mandate.
@@ -768,7 +903,21 @@ def simulate_options(
                     _bump("zero_size")
                     continue
                 cost = qty * fill_in
-                fee_in = cost_calc.buy_cost(cost).total if cost_calc is not None else (cost * fee_rate)
+                if cost_calc is not None:
+                    if k_short is None:
+                        fee_in = cost_calc.buy_cost(cost).total
+                    else:
+                        fee_in = (
+                            cost_calc.buy_cost(qty * long_fair * (1.0 + slip_rate)).total
+                            + cost_calc.sell_cost(qty * short_fair * max(0.0, 1.0 - slip_rate)).total
+                        )
+                else:
+                    if k_short is None:
+                        fee_in = cost * fee_rate
+                    else:
+                        fee_in = qty * (
+                            long_fair * (1.0 + slip_rate) + short_fair * max(0.0, 1.0 - slip_rate)
+                        ) * fee_rate
                 if cost + fee_in > cash:
                     _bump("insufficient_cash")
                     continue
@@ -777,6 +926,7 @@ def simulate_options(
                 in_pos = True
                 side = want_side
                 strike = k
+                short_strike = k_short
                 iv_entry = iv
                 rv_entry = rv_now
                 entry_i = i
@@ -786,20 +936,45 @@ def simulate_options(
                 contracts = qty
                 entry_fee = fee_in
                 entry_eq = eq_arr[i]
-                delta_entry = bs_delta(spot_in, k, t_entry_yrs, iv, side, opt_cfg.rate)
+                delta_entry = _position_greeks(
+                    spot_in, k, k_short, t_entry_yrs, iv, side, opt_cfg.rate,
+                )["delta"]
                 entry_horizon = int(sess_horizons[i])
                 entry_deliv = float(d_val) if np.isfinite(d_val) else float("nan")
                 entry_size_mult = size_mult
+                prev_spot = spot_in
+                prev_t_rem = t_entry_yrs
+                delta_pnl = 0.0
+                gamma_pnl = 0.0
+                theta_pnl = 0.0
+                vega_pnl = 0.0
+                entry_slip = qty * (fill_in - fair_opt)
 
     if in_pos:
         t_rem = _remaining_t(n - 1)
-        mark_px = bs_price(c[n - 1], strike, t_rem, iv_entry, side, opt_cfg.rate)
-        _record_exit(n - 1, max(0.01, mark_px * (1.0 - slip_rate)), "end_of_data")
+        mark_px, eod_long, eod_short = _position_px(
+            c[n - 1], strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate,
+        )
+        if short_strike is None:
+            _record_exit(n - 1, max(0.01, mark_px * (1.0 - slip_rate)), "end_of_data",
+                         fair_exit_px=mark_px)
+        else:
+            eod_fill = max(0.01, mark_px - (eod_long + eod_short) * slip_rate)
+            eod_fee = (
+                (cost_calc.sell_cost(contracts * eod_long).total
+                 + cost_calc.buy_cost(contracts * eod_short).total)
+                if cost_calc is not None
+                else contracts * (eod_long + eod_short) * fee_rate
+            )
+            _record_exit(n - 1, eod_fill, "end_of_data", fair_exit_px=mark_px,
+                         exit_fee_override=eod_fee)
 
     eq_ser = pd.Series(eq_arr, index=times, name="equity")
     trades_df = pd.DataFrame(trades)
     metrics = full_report(eq_ser, trades_df, periods_per_year=bpy,
                           initial_capital=cfg.backtest.initial_capital)
+    for gcol in ("delta_pnl", "gamma_pnl", "theta_pnl", "vega_pnl", "cost_drag", "residual_pnl"):
+        metrics[gcol] = float(trades_df[gcol].sum()) if (not trades_df.empty and gcol in trades_df) else 0.0
     return OptionSimResult(config=opt_cfg, symbol=symbol, equity=eq_ser,
                            trades=trades_df, metrics=metrics, skipped=skipped)
 
@@ -914,6 +1089,17 @@ def default_option_sweep() -> List[OptionSimConfig]:
             target_delta=0.65, dte_days=7.0, max_hold_bars=None, iv_rv_markup=1.05,
             enforce_stop_distance_bounds=True,
         ),
+        # Vertical debit spreads (buy 0.65-delta, sell 0.30-delta OTM wing)
+        OptionSimConfig(
+            "itm65_otm30_spread_eod",
+            target_delta=0.65, short_delta=0.30, dte_days=7.0, max_hold_bars=None,
+            iv_rv_markup=1.05,
+        ),
+        OptionSimConfig(
+            "itm65_otm30_rv_spread_eod",
+            target_delta=0.65, short_delta=0.30, dte_days=7.0, max_hold_bars=None,
+            iv_rv_markup=1.05, max_rv_pctile=0.80,
+        ),
     ]
 
 
@@ -1025,5 +1211,9 @@ def run_option_study(
             "avg_alloc_pct": round(avg_alloc, 2),
             "avg_r": m.get("avg_r"),
             "fees": m.get("total_fees"),
+            "delta_pnl": round(float(port_trades["delta_pnl"].sum()), 2) if (not port_trades.empty and "delta_pnl" in port_trades) else 0.0,
+            "gamma_pnl": round(float(port_trades["gamma_pnl"].sum()), 2) if (not port_trades.empty and "gamma_pnl" in port_trades) else 0.0,
+            "theta_pnl": round(float(port_trades["theta_pnl"].sum()), 2) if (not port_trades.empty and "theta_pnl" in port_trades) else 0.0,
+            "cost_drag": round(float(port_trades["cost_drag"].sum()), 2) if (not port_trades.empty and "cost_drag" in port_trades) else 0.0,
         })
     return pd.DataFrame(rows)

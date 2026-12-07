@@ -24,15 +24,16 @@ option-buying improvement proposals against the tree, before any further code wa
 
 ### S1 — IV percentile regime gate (entry filter)
 
-- **Status:** **Validated survivor** (implemented 2026-12-03; walk-forward evidence below)
+- **Status:** **Implemented (sample-sensitive — do not promote on 60-day data)** (implemented 2026-12-03; 20-name follow-up 2026-12-07)
 - **Finding:** the live scan vetoes on a single-point IV/RV ratio (`atm_iv / rv20_pct > 1.05`), and the simulator buys at `iv_rv_markup × causal RV20`. No percentile/rank of IV over a trailing window.
 - **Change:** `rv_percentile()` + `_trailing_rv_history()` in `backtest/options_sim.py`; `OptionSimConfig.max_rv_pctile` (0..1, default `None` = off) and `rv_pctile_window` (default 60 sessions). The entry gate ranks the bar's causal RV20 against its own trailing session history (de-duplicated to one value per session, oldest→newest) and skips with `high_rv_pctile` when the rank exceeds the cap. Warmup (<5 sessions) leaves the gate inert, not vetoing.
 - **Sweep:** added `itm65_rv_pctile_eod` (`target_delta=0.65`, EOD hold, `max_rv_pctile=0.80`).
 - **Tests:** `test_rv_percentile_ranks_current_vol_in_trailing_history`, `test_rv_percentile_trims_the_most_recent_window_and_needs_warmup`, `test_max_rv_pctile_vetoes_expensive_vol_and_defaults_off`.
-- **Design note (deep-check finding):** NSE publishes no IV history (`data/option_chain.py`: "cannot be backfilled"), so the simulator ranks the synthetic pricing vol. `iv = rv20 × iv_rv_markup` with a constant markup is order-equivalent to ranking `rv20` within RV history, which is exactly what a live IV percentile measures once the chain recorder has accumulated enough sessions. Live wiring is now in `screener/options_scan.py` (`OptionFilterConfig.max_iv_pctile`, `OptionScanCandidate.iv_pctile_rank`, `iv_percentile_from_panel()`) and `cli.py` (`tvlab options scan --max-iv-pctile`), plus `scan_log.py` (`RECORD_COLUMNS`); default stays `None` (off) until `data/option_chain/chain_features.parquet` accumulates ≥5 sessions (currently 1 session).
+- **Design note (deep-check finding):** NSE publishes no IV history (`data/option_chain.py`: "cannot be backfilled"), so the simulator ranks the synthetic pricing vol. `iv = rv20 × iv_rv_markup` with a constant markup is order-equivalent to ranking `rv20` within RV history, which is exactly what a live IV percentile measures once the chain recorder has accumulated enough sessions. Live wiring is now in `screener/options_scan.py` (`OptionFilterConfig.max_iv_pctile`, `OptionScanCandidate.iv_pctile_rank`, `iv_percentile_from_panel()`) and `cli.py` (`tvlab options scan --max-iv-pctile`), plus `scan_log.py` (`RECORD_COLUMNS`); default stays `None` (off) until `data/option_chain/chain_features.parquet` accumulates ≥5 sessions (2 sessions captured as of `2026-12-07`: `2026-11-25` and `2026-12-07`, 436 rows).
 - **Validation result:**
   - *5-name screen:* fixed-config OOS +7.52% vs +6.76% baseline, PF 2.52 vs 2.15, avg R 0.45 vs 0.34, win rate 60% vs 50%, Max DD 2.07% vs 2.27% (40 vs 48 trades; 6 better / 18 unchanged / 1 worse); survives worst-fill (7.38%) and rupee costs (7.49% vs 6.73%); flat across caps 0.70–0.90.
-  - *20-name broadened run (169 baseline OOS trades):* +2.98% vs +2.90% baseline (+2.92% vs +2.84% worst-fill), highest DSR (0.923 in 12-trial / 0.914 in 18-trial), highest PF (1.62 vs 1.52), avg R 0.23 vs 0.17, lowest EOD Max DD (1.20% vs 1.59%), 130 vs 169 trades, 15 better / 73 same / 11 worse of 99 comparable windows. On the wider universe S1's return edge shrinks to +0.08pp, so its real value is risk/drawdown/PF improvement with fewer trades rather than raw return expansion.
+  - *20-name broadened run (Oct 5 – Dec 3, 169 baseline OOS trades):* +2.98% vs +2.90% baseline (+2.92% vs +2.84% worst-fill), highest DSR (0.923 in 12-trial / 0.914 in 18-trial), highest PF (1.62 vs 1.52), avg R 0.23 vs 0.17, lowest EOD Max DD (1.20% vs 1.59%), 130 vs 169 trades, 15 better / 73 same / 11 worse of 99 comparable windows.
+  - *20-name shifted window (Oct 8 – Dec 7, 15/20 refreshed to 2026-12-07, 168 baseline OOS trades):* **+0.21% (+0.19% rupee)** vs **+0.62% (+0.59% rupee)** baseline, PF 1.05 vs 1.11, DSR 0.318 vs 0.407, `delta_pnl = -9,308` vs `+37,474`, even with 24 better / 14 worse windows. Shifting the 60-day window by just 3 sessions flips S1 below baseline, proving the 60-day Yahoo window cannot validate any filter's return edge. Keep opt-in until multi-quarter Dhan/CSV history is tested.
 - **Why it improves ROI:** avoids buying when implied vol is rich relative to its own history, not just relative to realised vol.
 - **Why it improves option picking:** filters entry by vol regime rather than a single threshold; keeps strike selection (delta-based) honest.
 
@@ -220,31 +221,68 @@ Fetched via `scripts/fetch_option_validation_data.py` (20 liquid NSE F&O stocks,
 
 ---
 
+## Round-3: Chain snapshot, live `veto_audit`, Greeks attribution, debit spreads & 20-symbol rupee costs (2026-12-07)
+
+### 1. Chain-panel accumulation (`tvlab chain snapshot`)
+- Ran `tvlab chain snapshot` live for `2026-12-07`: **218/218** NSE F&O securities succeeded. `data/option_chain/chain_features.parquet` now holds **436 rows across 2 days** (`2026-11-25`, `2026-12-07`).
+- Added `scripts/run_chain_snapshot.ps1` (supports `-RegisterTask -At "15:45"` for Windows Task Scheduler weekdays after market close). >=5 sessions needed for warmup before `--max-iv-pctile` activates.
+
+### 2. Multi-quarter 5m validation (`--source dhan` / `csv`)
+- **Blocked on external data/credentials:** `DHAN_CLIENT_ID` / `DHAN_ACCESS_TOKEN` are unset and no multi-quarter broker 5m CSVs exist locally (`data/cache/` holds only Yahoo's ~60-day 5m windows).
+- Wired `--source` and `--csv-root` into `scripts/validate_option_improvements.py` so multi-quarter OOS runs execute with a single command once Dhan or broker CSVs are connected.
+
+### 3. Live `veto_audit` (`tvlab options audit`) on `data/scan_log.jsonl`
+- Added `forward_bp_from_bars()` in `src/tvlab/screener/scan_log.py` and `tvlab options audit` in `src/tvlab/cli.py`.
+- Scored `data/scan_log.jsonl` (**412 rows across 3 sessions** `2026-12-01`..`2026-12-03`, **125 directional `(session, symbol)` pairs** against session-close spot return; limit fill rate **7/16 passive plans = 43.8%**):
+  - **Strongest protective vetoes (`delta_bp < 0`):** `counter_index_htf` (`n=206`, `-48.6 bp`, `t=-4.96`), `failing_entry` (`n=122`, `-45.0 bp`, `t=-4.66`), `orb_stopped` (`n=105`, `-43.6 bp`, `t=-4.34`), `opposing_wall_flow` (`n=2`, `-95.3 bp`, `t=-15.81`), `iv_too_rich` (`n=4`, `-6.6 bp`, `t=-0.53`, thin `n`).
+  - **Veto removing strong spot continuation (`delta_bp > 0`):** `extended_entry` (`n=150`, vetoed `+43.1 bp` vs passed `-10.2 bp`, `delta_bp=+53.3`, `t=+5.38`) — note: spot continuation after `>0.35R` does not include option stop/theta risk, so keep watching with more sessions. `strong_call_wall_near` (`n=2`, `+95.3 bp`) and liquidity vetoes (`low_option_volume` `n=9`, `wide_option_spread` `n=13`) have small `n` and remain risk/execution guards.
+
+### 4. Greeks attribution, vertical debit spreads & 20-symbol rupee costs
+- **Implemented in `src/tvlab/backtest/options_sim.py`:** `bs_greeks()`, step-by-step bar Taylor decomposition (`delta_pnl`, `gamma_pnl`, `theta_pnl`, `vega_pnl`, `cost_drag`, `residual_pnl`, summing identically to `pnl`), and vertical debit spreads (`OptionSimConfig.short_delta`, sweeps `itm65_otm30_spread_eod` and `itm65_otm30_rv_spread_eod`).
+- **20-symbol OOS run (`Oct 8 – Dec 7` on 15 refreshed names + `Oct 5 – Dec 3` on 5 names; `--worst` and `--rupee`, `output/option_wf_validation_20_spreads.csv` & `output/option_wf_validation_20_rupee.csv`):**
+
+| Variant | Bps ret | Rupee ret | Worst ret | PF (bps / rupee) | Max DD (bps / rupee) | `delta_pnl` | `gamma_pnl` | `theta_pnl` | `cost_drag` (bps / rupee) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `itm65_dyn_dte_eod` | +1.60% | +1.57% | +1.20% | 1.20 / 1.19 | 2.55% / 2.56% | +26,567 | +224,456 | -48,356 | -37,599 / -40,124 |
+| `itm65_rv_dyn_dte_eod` | +1.06% | +1.04% | +0.66% | 1.16 / 1.16 | 2.34% / 2.35% | -13,371 | +192,793 | -34,345 | -25,626 / -27,412 |
+| `itm65_tod_1100_eod` | +0.97% | +0.95% | +0.90% | 1.18 / 1.18 | 2.06% / 2.07% | +71,427 | +136,853 | -26,785 | -38,175 / -40,585 |
+| `itm65_7dte_eod` (base) | +0.62% | +0.59% | +0.55% | 1.11 / 1.11 | 2.06% / 2.07% | +37,474 | +142,001 | -27,804 | -40,243 / -42,804 |
+| `itm65_vol_size_eod` | +0.48% | +0.44% | +0.40% | 1.10 / 1.09 | 1.96% / 1.97% | +20,391 | +135,320 | -24,859 | -34,730 / -38,011 |
+| `itm65_rv_pctile_eod` | +0.21% | +0.19% | +0.13% | 1.05 / 1.05 | 1.96% / 1.97% | -9,308 | +126,762 | -21,280 | -27,817 / -29,632 |
+| `itm65_otm30_spread_eod` | -0.49% | -0.55% | -0.57% | 0.91 / 0.90 | 1.99% / 2.02% | +52,567 | **-10,045** | **-1,814** | -80,375 / -85,731 |
+| `itm65_otm30_rv_spread_eod` | -0.60% | -0.64% | -0.68% | 0.86 / 0.86 | 1.87% / 1.90% | +14,902 | -8,547 | -1,286 | -56,372 / -60,152 |
+
+- **Key structural findings:**
+  1. **Intraday ORB option P&L is Gamma-driven, so debit spreads hurt:** single-leg `itm65_7dte_eod` earns `+142,001` from Gamma vs `+37,474` Delta and `-27,804` Theta. Selling the 0.30-delta OTM wing cuts Theta by 93% (`-1,814`), **but** flips Gamma negative (`-10,045`) and doubles two-leg transaction costs (`-80,375` bps / `-85,731` rupee), making spreads net losers (`-0.49%` / `-0.55%`).
+  2. **60-day sample instability (S1 demoted):** shifting 15/20 symbols forward by 3 days dropped the baseline from `+2.90%` to `+0.62%` and dropped `S1` from `+2.98%` to `+0.21%` (below baseline). No filter should be promoted on 60-day data; keep all flags opt-in until multi-quarter Dhan/CSV validation runs.
+  3. **Rupee-cost sensitivity:** Indian statutory charges + NSE lot sizes trim ~0.02–0.06pp on single-leg configs vs the bps model (preserving rankings) and hit two-leg spreads harder (~0.06pp extra from ₹20/order x 4 orders).
+
+---
+
 ## Consolidated implementation order (when we implement all)
 
 1. ~~**S6**~~ — walk-forward wiring for option studies — **DONE** (2026-12-03): `run_walk_forward(option_configs=...)`, `_evaluate_option`, `run_option_walk_forward`, `run_option_walk_forward_study`, and `tvlab options --walk-forward` / `--config-name`; tests in `tests/test_option_walkforward.py`.
 2. ~~**S2**~~ — stop-aware dynamic DTE — **DONE** (2026-12-03); OOS-positive (and S1+S2 combo tested) but not promoted (higher DD, inconsistent per window).
 3. ~~**S3**~~ — moneyness-aware premium stop — **DONE** (2026-12-03); measured inert in the delta-targeted simulator.
-4. ~~**S1**~~ — IV percentile regime gate — **DONE + VALIDATED** (2026-12-03): `rv_percentile` / `_trailing_rv_history`, `OptionSimConfig.max_rv_pctile`, sweep `itm65_rv_pctile_eod`, plus live wiring (`iv_percentile_from_panel`, `OptionFilterConfig.max_iv_pctile`, `--max-iv-pctile`); tests in `tests/test_options_sim.py` and `tests/test_options_scan.py`. Only promoted survivor (risk-quality gate on 20 names).
-5. ~~**S5**~~ — IV/RV-informed sizing — **DONE** (2026-12-03): `vol_regime_size_multiplier`, sim + live flags, sweep `itm65_vol_size_eod`; tests in `tests/test_options_sim.py` and `tests/test_options_scan.py`. Not promoted (S1 subsumes it; cost-fragile).
+4. ~~**S1**~~ — IV percentile regime gate — **DONE (opt-in; demoted from promoted after Oct 8 – Dec 7 window shift)** (2026-12-03 / 2026-12-07): `rv_percentile` / `_trailing_rv_history`, `OptionSimConfig.max_rv_pctile`, sweep `itm65_rv_pctile_eod`, plus live wiring (`iv_percentile_from_panel`, `OptionFilterConfig.max_iv_pctile`, `--max-iv-pctile`); tests in `tests/test_options_sim.py` and `tests/test_options_scan.py`.
+5. ~~**S5**~~ — IV/RV-informed sizing — **DONE** (2026-12-03): `vol_regime_size_multiplier`, sim + live flags, sweep `itm65_vol_size_eod`; tests in `tests/test_options_sim.py` and `tests/test_options_scan.py`. Not promoted (cost-fragile).
 6. ~~**S4**~~ — time-of-day / expiry-week entry filter — **DONE** (2026-12-03): `max_entry_tod` + `avoid_expiry_weekday` on `OptionSimConfig`, sweeps `itm65_tod_cutoff_eod` (inert at 13:00), `itm65_tod_1100_eod` (marginal), `itm65_tod_1030_eod` (worse); tests in `tests/test_options_sim.py`. Expiry-week sweep awaits a real expiry calendar.
 7. ~~**S8**~~ — premium-stop fill-model decision — **DONE** (2026-12-03): slippage direction confirmed adverse; `premium_stop_fill="worst"` conservative bound, sweep `itm65_stop_worst_fill_eod`; test in `tests/test_options_sim.py`. Measured: bound costs ~0.13pp and preserves the ranking.
 8. ~~**S7**~~ — align option sizing with risk-mandate stop-distance bounds — **DONE** (2026-12-03): `enforce_stop_distance_bounds` on `OptionSimConfig`, sweep `itm65_stop_bounds_eod`; test in `tests/test_options_sim.py`. Measured inert on this sample; consistency guard, not an alpha filter.
+9. ~~**Spreads / Greeks / Audit CLI**~~ — **DONE** (2026-12-07): `bs_greeks()`, trade-level Greeks attribution, `short_delta` debit spreads (`itm65_otm30_spread_eod`, `itm65_otm30_rv_spread_eod` — measured net negative for intraday ORB due to lost Gamma + 2x costs), `tvlab options audit`, 20-symbol `--rupee` validation, and `scripts/run_chain_snapshot.ps1`.
 
-All eight items are implemented with default-off flags preserving the baselines. Validation (2026-12-03, cached real NSE data) leaves **S1 as the only promotion candidate**: use `itm65_rv_pctile_eod` as the recommended option-study config. S2/S5 remain opt-in, S3/S4/S7 are correctness features, S8's trigger default is confirmed. No live default is flipped (the live IV percentile needs chain-panel history that does not exist yet).
+All items are implemented with default-off flags preserving baselines. Because shifting the 60-day window by 3 sessions swung the baseline from +2.90% to +0.62% and reversed S1 below baseline, **no filter or live default is promoted** until multi-quarter Dhan/CSV bars and >=5 daily chain snapshots exist.
 
-Next steps, in order:
+Next steps (external data / daily operations):
 
-1. Accumulate `data/option_chain/chain_features.parquet` by running `tvlab chain snapshot` daily after market close (currently 1 session from `2026-11-25`; ≥5 sessions needed for warmup, 60 ideal) before turning on `--max-iv-pctile` by default on `tvlab options scan`.
-2. Re-validate S1 / S1+S2 on a multi-quarter 5m dataset once a longer-history intraday source (e.g. Dhan / broker CSV) is connected, since Yahoo caps 5m at ~60 days.
-3. Evaluate `veto_audit` against forward scan logs (`data/scan_log.jsonl`) once live scans accumulate, especially for S3 (`moneyness_aware_stop`) and live S1 (`max_iv_pctile`) where strike selection and real IV diverge from synthetic BS.
-
-Spreads / Greeks attribution (new hypothesis space) are deliberately deferred until the promoted S1 config is re-validated on a wider, longer sample.
+1. Run `.\scripts\run_chain_snapshot.ps1 -RegisterTask -At "15:45"` (or run `tvlab chain snapshot` daily) until `data/option_chain/chain_features.parquet` holds >=5 sessions (currently 2: `2026-11-25`, `2026-12-07`).
+2. Connect Dhan (`DHAN_CLIENT_ID` / `DHAN_ACCESS_TOKEN` + `TVLAB_DHAN_HISTORY_UNVERIFIED=1`) or place multi-quarter 5m broker CSVs in `data/live/` and run `scripts/validate_option_improvements.py --source dhan --rupee --worst` (or `--source csv`).
+3. Keep running `tvlab options audit` as `data/scan_log.jsonl` grows across more sessions.
 
 ---
 
 ## Suggested live-command surface for each (so changes stay testable)
 
-- `tvlab options --premium-grid` (S3 adjacent), `tvlab options --walk-forward` (S2, S5, S6), `tvlab options scan --max-iv-pctile` (S1, S4, S5), `tvlab variants` (S6).
-- Validation reproducer: `scripts/validate_option_improvements.py` (per-variant OOS table + `--worst` bound; writes `output/option_wf_validation_20.csv` / `output/option_wf_validation_20_worst.csv`) and `scripts/fetch_option_validation_data.py`.
+- `tvlab options --premium-grid` (S3 adjacent), `tvlab options --walk-forward` (S2, S5, S6), `tvlab options scan --max-iv-pctile` (S1, S4, S5), `tvlab options audit` (scan-log `veto_audit`), `tvlab chain snapshot` (`scripts/run_chain_snapshot.ps1`), `tvlab variants` (S6).
+- Validation reproducer: `scripts/validate_option_improvements.py` (per-variant OOS table + Greeks attribution + `--worst` / `--rupee` / `--source`; writes `output/option_wf_validation_20*.csv`) and `scripts/fetch_option_validation_data.py`.
 - Tests: `tests/test_options_sim.py`, `tests/test_options_scan.py`, `tests/test_option_chain.py`, `tests/test_signal_quality.py`, `tests/test_option_walkforward.py`.

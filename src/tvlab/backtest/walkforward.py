@@ -676,6 +676,10 @@ def run_option_walk_forward_study(
             "win_rate": m.get("win_rate"),
             "avg_r": m.get("avg_r"),
             "fees": m.get("total_fees"),
+            "delta_pnl": round(float(port_trades["delta_pnl"].sum()), 2) if (not port_trades.empty and "delta_pnl" in port_trades) else 0.0,
+            "gamma_pnl": round(float(port_trades["gamma_pnl"].sum()), 2) if (not port_trades.empty and "gamma_pnl" in port_trades) else 0.0,
+            "theta_pnl": round(float(port_trades["theta_pnl"].sum()), 2) if (not port_trades.empty and "theta_pnl" in port_trades) else 0.0,
+            "cost_drag": round(float(port_trades["cost_drag"].sum()), 2) if (not port_trades.empty and "cost_drag" in port_trades) else 0.0,
             "symbols": len(used),
             "windows": windows,
         })

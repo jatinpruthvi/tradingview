@@ -13,6 +13,7 @@ from tvlab.backtest.option_costs import (
 from tvlab.backtest.options_sim import (
     OptionSimConfig,
     bs_delta,
+    bs_greeks,
     bs_implied_vol,
     bs_price,
     causal_prev_delivery,
@@ -574,3 +575,79 @@ def test_stop_distance_bounds_carry_the_risk_mandate_into_option_entries():
     # No stop (NaN) -> no spot distance to bound; the premium stop governs.
     assert len(run(None, True).trades) == 1
     assert OptionSimConfig().enforce_stop_distance_bounds is False
+
+
+def test_greeks_attribution_decomposes_trade_pnl_exactly():
+    df = _sessions(n_sessions=6, bars=75, step_per_bar=0.25)
+    sig = blank_signals(df)
+    sig.iloc[5, sig.columns.get_loc("signal")] = 1.0
+    cfg = load_config("indian_equities", "intraday")
+    res = simulate_options(
+        df, sig, cfg,
+        OptionSimConfig(target_delta=0.65, dte_days=7.0, max_hold_bars=12),
+        symbol="TEST",
+    )
+    assert len(res.trades) == 1
+    tr = res.trades.iloc[0]
+    total = (
+        tr["delta_pnl"] + tr["gamma_pnl"] + tr["theta_pnl"]
+        + tr["vega_pnl"] + tr["cost_drag"] + tr["residual_pnl"]
+    )
+    assert total == pytest.approx(tr["pnl"], abs=1e-6)
+    assert tr["delta_pnl"] > 0  # spot drifted up +0.25/bar on a Call
+    assert tr["gamma_pnl"] > 0  # long gamma
+    assert tr["theta_pnl"] < 0  # long option bleeds theta
+    assert tr["cost_drag"] < 0  # fees + slippage
+    assert res.metrics["delta_pnl"] == pytest.approx(tr["delta_pnl"])
+
+    g_ce = bs_greeks(1000.0, 1000.0, 7.0 / 365.0, 0.25, side=1)
+    g_pe = bs_greeks(1000.0, 1000.0, 7.0 / 365.0, 0.25, side=-1)
+    assert g_ce["gamma"] == pytest.approx(g_pe["gamma"], rel=1e-6)
+    assert g_ce["vega"] == pytest.approx(g_pe["vega"], rel=1e-6)
+    assert g_ce["theta"] < 0 and g_pe["theta"] < 0
+
+
+def test_vertical_debit_spread_reduces_entry_cost_and_theta_bleed():
+    df = _sessions(n_sessions=6, bars=75, step_per_bar=0.05)
+    cfg = load_config("indian_equities", "intraday")
+
+    # Test both Call (+1) and Put (-1) spreads
+    for side in (1, -1):
+        sig = blank_signals(df)
+        sig.iloc[5, sig.columns.get_loc("signal")] = float(side)
+        single = simulate_options(
+            df, sig, cfg,
+            OptionSimConfig(target_delta=0.65, dte_days=7.0, max_hold_bars=12),
+            symbol="TEST",
+        )
+        spread = simulate_options(
+            df, sig, cfg,
+            OptionSimConfig(target_delta=0.65, short_delta=0.30, dte_days=7.0, max_hold_bars=12),
+            symbol="TEST",
+        )
+        assert len(spread.trades) == 1
+        s_tr = spread.trades.iloc[0]
+        o_tr = single.trades.iloc[0]
+        assert s_tr["entry_price"] < o_tr["entry_price"]
+        if side > 0:
+            assert s_tr["short_strike"] > s_tr["strike"]
+        else:
+            assert s_tr["short_strike"] < s_tr["strike"]
+        # Per-unit theta bleed is strictly smaller in magnitude on the debit spread
+        assert abs(s_tr["theta_pnl"] / s_tr["units"]) < abs(o_tr["theta_pnl"] / o_tr["units"])
+        total = (
+            s_tr["delta_pnl"] + s_tr["gamma_pnl"] + s_tr["theta_pnl"]
+            + s_tr["vega_pnl"] + s_tr["cost_drag"] + s_tr["residual_pnl"]
+        )
+        assert total == pytest.approx(s_tr["pnl"], abs=1e-6)
+
+    # Invalid short_delta (>= target_delta) is skipped cleanly
+    sig_bad = blank_signals(df)
+    sig_bad.iloc[5, sig_bad.columns.get_loc("signal")] = 1.0
+    bad = simulate_options(
+        df, sig_bad, cfg,
+        OptionSimConfig(target_delta=0.50, short_delta=0.65, dte_days=7.0, max_hold_bars=12),
+        symbol="TEST",
+    )
+    assert bad.trades.empty
+    assert bad.skipped.get("invalid_spread_strikes") == 1

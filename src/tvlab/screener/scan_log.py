@@ -338,3 +338,64 @@ def plan_fill_rate(log: pd.DataFrame) -> Dict[str, Any]:
     if checks:
         out["fill_rate_pct"] = round(100.0 * fills / checks, 1)
     return out
+
+
+def forward_bp_from_bars(
+    log: pd.DataFrame,
+    bars_by_symbol: Mapping[str, pd.DataFrame],
+) -> pd.Series:
+    """Build directional session-close forward returns (bp) for ``veto_audit``.
+
+    For each directional ``(session, symbol)`` row (``BUY CE`` = +1,
+    ``BUY PE`` = -1), computes ``side * (session_close - entry_spot) /
+    entry_spot * 10_000`` using the bar frame for that symbol on ``session``.
+    Rows without a directional action or missing session bars are omitted so
+    unscorable rows are excluded cleanly rather than treated as 0 bp.
+    """
+    empty = pd.Series(dtype=float, index=pd.MultiIndex.from_tuples([], names=["session", "symbol"]))
+    if log is None or log.empty or not bars_by_symbol:
+        return empty
+
+    out: Dict[Tuple[str, str], float] = {}
+    for _, row in log.iterrows():
+        sess = str(row.get("session") or "")[:10]
+        sym = str(row.get("symbol") or "").strip()
+        if not sess or not sym or (sess, sym) in out:
+            continue
+        act = str(row.get("action") or "").upper()
+        side = 1 if "CE" in act else (-1 if "PE" in act else 0)
+        if side == 0:
+            continue
+
+        df = (
+            bars_by_symbol.get(sym)
+            if sym in bars_by_symbol
+            else bars_by_symbol.get(f"{sym}.NS")
+        )
+        if df is None and sym == "NIFTY":
+            df = bars_by_symbol.get("^NSEI")
+        if df is None or df.empty or not isinstance(df.index, pd.DatetimeIndex):
+            continue
+
+        idx_ist = df.index.tz_convert(IST) if df.index.tz is not None else df.index
+        sess_df = df[idx_ist.strftime("%Y-%m-%d") == sess]
+        if sess_df.empty:
+            continue
+
+        ref_spot = pd.to_numeric(row.get("spot"), errors="coerce")
+        if pd.notna(ref_spot) and float(ref_spot) > 0:
+            entry_px = float(ref_spot)
+        else:
+            as_of = str(row.get("as_of_ist") or "").strip()
+            sess_times = idx_ist[idx_ist.strftime("%Y-%m-%d") == sess].strftime("%H:%M")
+            after = sess_df[sess_times >= as_of] if as_of else sess_df
+            entry_px = float((after if not after.empty else sess_df)["close"].iloc[0])
+
+        exit_px = float(sess_df["close"].iloc[-1])
+        if entry_px > 0 and np.isfinite(exit_px):
+            out[(sess, sym)] = round(side * (exit_px - entry_px) / entry_px * 10_000.0, 2)
+
+    if not out:
+        return empty
+    idx = pd.MultiIndex.from_tuples(list(out.keys()), names=["session", "symbol"])
+    return pd.Series(list(out.values()), index=idx, dtype=float)

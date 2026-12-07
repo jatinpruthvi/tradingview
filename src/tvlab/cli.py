@@ -2624,6 +2624,82 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
         console.print(f"[yellow]errors ({len(errors)}): {errors}[/yellow]")
 
 
+@options_cmd.command("audit")
+@click.option("--log", "log_to", type=click.Path(path_type=Path),
+              default=DEFAULT_SCAN_LOG, show_default=False,
+              help="JSONL scan log written by `tvlab options scan`")
+@click.option("--market", default="indian_equities", show_default=True)
+@click.option("--style", default="intraday", show_default=True)
+@click.option("--data-source", default=None,
+              help="override bar source when fetching session closes (default: nse / yahoo_chart)")
+@click.option("--cached", is_flag=True, help="use cached bars only (no network)")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def options_audit(log_to, market, style, data_source, cached, as_json) -> None:
+    """Score logged scan vetoes against directional session-close forward returns."""
+    import json as _json
+    from .data.store import DataStore
+    from .screener.options_scan import INDEX_YF_MAP
+    from .screener.scan_log import (
+        forward_bp_from_bars,
+        load_scan_log,
+        plan_fill_rate,
+        veto_audit,
+    )
+
+    log_df = load_scan_log(log_to)
+    if log_df.empty:
+        console.print(f"[yellow]{log_to} has no rows[/yellow] - run `tvlab options scan` first")
+        return
+
+    cfg = _cfg(market, style, None, (), data_source)
+    store = DataStore(cfg)
+    syms = sorted({str(s).strip() for s in log_df["symbol"].dropna() if str(s).strip()})
+    bars_by_symbol: Dict[str, pd.DataFrame] = {}
+    for sym in syms:
+        is_idx = sym in INDEX_YF_MAP
+        yf_sym = INDEX_YF_MAP.get(sym, f"{sym}.NS")
+        src = data_source or ("yahoo_chart" if is_idx else "nse")
+        try:
+            bars_by_symbol[sym] = store.ohlcv(yf_sym, cfg.timeframe.execution,
+                                              use_cache=cached, source=src)
+        except Exception:  # noqa: BLE001
+            continue
+
+    fwd = forward_bp_from_bars(log_df, bars_by_symbol)
+    audit = veto_audit(log_df, fwd)
+    fill = plan_fill_rate(log_df)
+
+    if as_json:
+        click.echo(_json.dumps({
+            "rows": int(len(log_df)),
+            "sessions": int(log_df["session"].nunique()),
+            "scored_pairs": int(len(fwd)),
+            "plan_fill_rate": fill,
+            "veto_audit": audit.to_dict(orient="records"),
+        }, indent=2, default=str))
+        return
+
+    console.print(
+        f"[bold]Scan log audit[/bold] - {len(log_df)} row(s) across "
+        f"{log_df['session'].nunique()} session(s), {len(fwd)} directional pair(s) scored"
+    )
+    console.print(
+        f"Limit fill rate: {fill['filled']}/{fill['passive_plans']} passive plans "
+        f"({fill['fill_rate_pct']}%)"
+    )
+    if audit.empty:
+        console.print("[yellow]No veto rows could be paired with session bars.[/yellow]")
+        return
+
+    t = Table(title="Veto audit (delta_bp = vetoed_mean_bp - passed_mean_bp)")
+    for col in audit.columns:
+        t.add_column(col, justify="left" if col == "veto" else "right")
+    for _, r in audit.iterrows():
+        t.add_row(*[_cell(r[c]) for c in audit.columns])
+    console.print(t)
+
+
 def _pct(v: Optional[float]) -> str:
     """Signed percentage, or '-' when the value is missing.
 

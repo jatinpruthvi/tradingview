@@ -458,3 +458,41 @@ def test_plan_says_when_the_limit_is_marketable():
 def test_plan_fill_status_survives_the_json_payload():
     rec = record_from_candidate(_cand(), session="2026-12-01")
     assert rec["opt_fill_status"] in ("marketable", "passive", "unknown")
+
+
+def test_forward_bp_from_bars_and_options_audit_cli(monkeypatch, tmp_path):
+    from tvlab.screener.scan_log import append_scan_log, forward_bp_from_bars
+
+    idx = pd.DatetimeIndex([
+        pd.Timestamp("2026-12-01 10:00", tz=IST),
+        pd.Timestamp("2026-12-01 15:25", tz=IST),
+    ])
+    bars = {
+        "AAA": pd.DataFrame({"open": [1000.0, 1020.0], "high": [1010.0, 1030.0],
+                             "low": [995.0, 1015.0], "close": [1000.0, 1020.0],
+                             "volume": [1000.0, 1000.0]}, index=idx),
+        "BBB": pd.DataFrame({"open": [1000.0, 990.0], "high": [1005.0, 995.0],
+                             "low": [990.0, 985.0], "close": [1000.0, 990.0],
+                             "volume": [1000.0, 1000.0]}, index=idx),
+    }
+    log_path = tmp_path / "scan.jsonl"
+    append_scan_log(log_path, [
+        _cand("AAA"),
+        _cand("BBB", atm_iv=40.0, rv20=20.0),
+    ], session="2026-12-01")
+
+    from tvlab.screener.scan_log import load_scan_log
+    log_df = load_scan_log(log_path)
+    fwd = forward_bp_from_bars(log_df, bars)
+    assert fwd.loc[("2026-12-01", "AAA")] == pytest.approx(200.0)
+    assert fwd.loc[("2026-12-01", "BBB")] == pytest.approx(-100.0)
+
+    monkeypatch.setattr(DataStore, "ohlcv", lambda self, sym, tf, **kw: bars[sym.replace(".NS", "")])
+    res = CliRunner().invoke(cli, [
+        "options", "audit", "--log", str(log_path), "--cached", "--json",
+    ])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["scored_pairs"] == 2
+    assert payload["veto_audit"][0]["veto"] == "iv_too_rich"
+    assert payload["veto_audit"][0]["delta_bp"] == pytest.approx(-300.0)

@@ -33,10 +33,12 @@ from typing import Dict, List, Optional
 import pandas as pd
 
 from tvlab.backtest.metrics import full_report
+from tvlab.backtest.option_costs import resolve_lot_size
 from tvlab.backtest.options_sim import OptionSimConfig, default_option_sweep
 from tvlab.backtest.walkforward import run_option_walk_forward
 from tvlab.config import load_config
 from tvlab.data.base import bars_per_year
+from tvlab.data.store import DataStore
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "data" / "cache"
@@ -62,6 +64,8 @@ VARIANTS = (
     "itm65_stop_worst_fill_eod",
     "itm65_stop_bounds_eod",
     "itm65_rv_dyn_dte_eod",
+    "itm65_otm30_spread_eod",
+    "itm65_otm30_rv_spread_eod",
 )
 SURVIVORS = (
     "itm65_7dte_eod",
@@ -70,6 +74,8 @@ SURVIVORS = (
     "itm65_vol_size_eod",
     "itm65_tod_1100_eod",
     "itm65_rv_dyn_dte_eod",
+    "itm65_otm30_spread_eod",
+    "itm65_otm30_rv_spread_eod",
 )
 
 
@@ -164,6 +170,10 @@ def _pooled(members: Dict[str, tuple[pd.Series, pd.DataFrame]], cfg, n_trials: i
         "max_dd_pct": round(float(m.get("max_drawdown_pct") or 0.0), 2),
         "n_trades": int(m.get("n_trades") or 0),
         "win_rate": round(float(m.get("win_rate") or 0.0), 1),
+        "delta_pnl": round(float(pt["delta_pnl"].sum()), 0) if (not pt.empty and "delta_pnl" in pt) else 0.0,
+        "gamma_pnl": round(float(pt["gamma_pnl"].sum()), 0) if (not pt.empty and "gamma_pnl" in pt) else 0.0,
+        "theta_pnl": round(float(pt["theta_pnl"].sum()), 0) if (not pt.empty and "theta_pnl" in pt) else 0.0,
+        "cost_drag": round(float(pt["cost_drag"].sum()), 0) if (not pt.empty and "cost_drag" in pt) else 0.0,
     }
 
 
@@ -172,27 +182,47 @@ def main() -> None:
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
     ap.add_argument("--worst", action="store_true",
                     help="also run the survivors under premium_stop_fill='worst'")
+    ap.add_argument("--rupee", action="store_true",
+                    help="apply Indian statutory rupee costs and NSE lot sizes to every variant")
+    ap.add_argument("--source", default=None,
+                    help="optional DataStore source (e.g. 'dhan' or 'csv') instead of local cache")
+    ap.add_argument("--csv-root", default=None,
+                    help="optional data.csv_root directory when --source csv")
     ap.add_argument("--out", type=Path, default=ROOT / "output" / "option_wf_validation.csv")
     args = ap.parse_args()
 
     cfg = _cfg()
+    if args.csv_root:
+        cfg = cfg.merge({"data.csv_root": str(args.csv_root)})
+    store = DataStore(cfg) if args.source else None
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
     lookup = {c.name: c for c in default_option_sweep()}
     configs: List[OptionSimConfig] = [lookup[n] for n in VARIANTS]
     if args.worst:
         configs += [replace(lookup[n], name=f"{n}__worst", premium_stop_fill="worst")
                     for n in SURVIVORS]
+    if args.rupee:
+        configs = [replace(c, use_rupee_costs=True) for c in configs]
 
     per_sym: Dict[str, Dict[str, dict]] = {}
     for sym in symbols:
-        frames = _frames(sym)
-        if frames is None:
-            print(f"[skip] {sym}: no cached 5m + 1d pair under {CACHE}", flush=True)
-            continue
-        df, bias = frames
+        if store is not None:
+            try:
+                df = store.ohlcv(sym, cfg.timeframe.execution, source=args.source)
+                bias = store.bias_frame(sym, source=args.source)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[skip] {sym}: {type(exc).__name__}: {exc}", flush=True)
+                continue
+        else:
+            frames = _frames(sym)
+            if frames is None:
+                print(f"[skip] {sym}: no cached 5m + 1d pair under {CACHE}", flush=True)
+                continue
+            df, bias = frames
+        lot_map = {sym: resolve_lot_size(sym)} if args.rupee else None
         per_sym[sym] = {}
         for ocfg in configs:
-            wf = run_option_walk_forward(cfg, sym, df, bias=bias, configs=[ocfg])
+            wf = run_option_walk_forward(cfg, sym, df, bias=bias, configs=[ocfg], lot_map=lot_map)
             per_sym[sym][ocfg.name] = {
                 "equity": wf.oos_equity,
                 "trades": wf.oos_trades,
