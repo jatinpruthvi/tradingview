@@ -150,6 +150,7 @@ class Http:
 
 # ------------------------------------------------------- Yahoo chart endpoint
 YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval={iv}&{query}"
+YAHOO_SPARK = "https://query2.finance.yahoo.com/v7/finance/spark?symbols={syms}&range={rg}&interval={iv}"
 
 #: Yahoo interval per tvlab timeframe. Anything not listed is resampled up from
 #: the closest supported interval.
@@ -176,14 +177,25 @@ _RANGE_DAYS = {"1d": 1, "5d": 5, "1mo": 30, "3mo": 90, "6mo": 180, "1y": 365,
 INDIA_INDEX_SYMBOLS = {
     "NIFTY": "^NSEI", "NIFTY50": "^NSEI", "NIFTY 50": "^NSEI",
     "BANKNIFTY": "^NSEBANK", "NIFTY BANK": "^NSEBANK",
-    "SENSEX": "^BSESN", "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
-    "MIDCPNIFTY": "NIFTY_MID_SELECT.NS",
+    "SENSEX": "^BSESN",
+    "FINNIFTY": "NIFTY_FIN_SERVICE.NS", "NIFTY FIN SERVICE": "NIFTY_FIN_SERVICE.NS",
+    "NIFTY FINANCIAL SERVICES": "NIFTY_FIN_SERVICE.NS",
+    "MIDCPNIFTY": "NIFTY_MID_SELECT.NS", "NIFTY MIDCAP SELECT": "NIFTY_MID_SELECT.NS",
     "NIFTYNXT50": "^NSMIDCP", "NIFTY NEXT 50": "^NSMIDCP",
-    "NIFTYIT": "^CNXIT", "NIFTYAUTO": "^CNXAUTO", "NIFTYPHARMA": "^CNXPHARMA",
-    "NIFTYMETAL": "^CNXMETAL", "NIFTYFMCG": "^CNXFMCG", "NIFTYREALTY": "^CNXREALTY",
-    "NIFTYENERGY": "^CNXENERGY", "NIFTYPSUBANK": "^CNXPSUBANK",
-    "NIFTYINFRA": "^CNXINFRA", "NIFTYMIDCAP": "NIFTY_MIDCAP_100.NS",
-    "INDIAVIX": "^INDIAVIX",
+    "NIFTYIT": "^CNXIT", "NIFTY IT": "^CNXIT",
+    "NIFTYAUTO": "^CNXAUTO", "NIFTY AUTO": "^CNXAUTO",
+    "NIFTYPHARMA": "^CNXPHARMA", "NIFTY PHARMA": "^CNXPHARMA",
+    "NIFTYMETAL": "^CNXMETAL", "NIFTY METAL": "^CNXMETAL",
+    "NIFTYFMCG": "^CNXFMCG", "NIFTY FMCG": "^CNXFMCG",
+    "NIFTYREALTY": "^CNXREALTY", "NIFTY REALTY": "^CNXREALTY",
+    "NIFTYENERGY": "^CNXENERGY", "NIFTY ENERGY": "^CNXENERGY",
+    "NIFTYPSUBANK": "^CNXPSUBANK", "NIFTY PSU BANK": "^CNXPSUBANK",
+    "NIFTYINFRA": "^CNXINFRA", "NIFTY INFRASTRUCTURE": "^CNXINFRA",
+    "NIFTYMEDIA": "^CNXMEDIA", "NIFTY MEDIA": "^CNXMEDIA",
+    "NIFTYMIDCAP": "NIFTY_MIDCAP_100.NS", "NIFTY MIDCAP 100": "NIFTY_MIDCAP_100.NS",
+    "NIFTY HEALTHCARE INDEX": "NIFTY_HEALTHCARE.NS", "NIFTYHEALTHCARE": "NIFTY_HEALTHCARE.NS",
+    "NIFTY CONSUMER DURABLES": "NIFTY_CONSR_DURBL.NS", "NIFTYCONSDUR": "NIFTY_CONSR_DURBL.NS",
+    "INDIAVIX": "^INDIAVIX", "INDIA VIX": "^INDIAVIX",
 }
 
 
@@ -338,6 +350,100 @@ class YahooChartSource:
             df = validate_ohlcv(resample(df, timeframe), symbol)
         return slice_range(df, start, end, limit)
 
+    def fetch_spark(
+        self,
+        symbols: Iterable[str],
+        interval: str = "1m",
+        range_str: str = "1d",
+        chunk_size: int = 20,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Batch-fetch recent closes and last/prev prices via Yahoo's spark endpoint.
+
+        Adapted from ``heysanjeevv/market-lab`` (MIT): sends up to ``chunk_size``
+        (default 20) tickers per HTTP call, cutting request volume ~20x for live
+        pre-screening and intraday monitors compared to individual v8 chart calls.
+        """
+        raw_syms = [str(s).strip() for s in symbols if str(s).strip()]
+        if not raw_syms:
+            return {}
+        iv = YAHOO_INTERVALS.get(interval, interval)
+        y_to_orig: Dict[str, List[str]] = {}
+        y_ordered: List[str] = []
+        for s in raw_syms:
+            y = yahoo_symbol(s, self.market)
+            if y not in y_to_orig:
+                y_to_orig[y] = []
+                y_ordered.append(y)
+            y_to_orig[y].append(s)
+
+        out: Dict[str, Dict[str, Any]] = {}
+        step = max(1, int(chunk_size))
+        for i in range(0, len(y_ordered), step):
+            batch = y_ordered[i:i + step]
+            q_syms = ",".join(urllib.parse.quote(y, safe="^=") for y in batch)
+            url = YAHOO_SPARK.format(syms=q_syms, rg=urllib.parse.quote(range_str), iv=urllib.parse.quote(iv))
+            try:
+                payload = self.http.get_json(url)
+            except DataError as exc:
+                if "HTTP 429" in str(exc):
+                    self.http.note_rate_limit(120.0)
+                    log.warning("Yahoo spark rate-limited (429); backing off")
+                    break
+                log.debug("Yahoo spark batch failed (%s)", exc)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Yahoo spark batch failed (%s)", exc)
+                continue
+
+            results = ((payload or {}).get("spark") or {}).get("result") or []
+            for res in results:
+                y_sym = res.get("symbol")
+                resp = (res.get("response") or [None])[0]
+                if not y_sym or not isinstance(resp, dict):
+                    continue
+                ts = resp.get("timestamp") or []
+                closes_raw = ((resp.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+                meta = resp.get("meta") or {}
+                series = pd.Series(dtype="float64")
+                if ts and len(ts) == len(closes_raw):
+                    series = pd.Series(
+                        pd.to_numeric(closes_raw, errors="coerce"),
+                        index=pd.to_datetime(ts, unit="s", utc=True),
+                        dtype="float64",
+                    ).dropna()
+                    if (
+                        self.session_filter
+                        and iv != "1d"
+                        and self.market in ("indian_equities", "india", "nse")
+                        and not series.empty
+                    ):
+                        idx_ist = series.index.tz_convert(IST)
+                        mins = idx_ist.hour * 60 + idx_ist.minute
+                        series = series[(mins >= SESSION_START_MIN) & (mins < SESSION_END_MIN)]
+
+                ltp = _num(meta.get("regularMarketPrice"))
+                if ltp is None and not series.empty:
+                    ltp = float(series.iloc[-1])
+                prev_close = _num(meta.get("chartPreviousClose"))
+                if prev_close is None:
+                    prev_close = _num(meta.get("previousClose"))
+                pct = (
+                    round((ltp / prev_close - 1.0) * 100.0, 2)
+                    if (ltp is not None and prev_close is not None and prev_close > 0)
+                    else None
+                )
+                rec = {
+                    "yahoo_symbol": y_sym,
+                    "closes": series,
+                    "ltp": ltp,
+                    "prev_close": prev_close,
+                    "pct_change": pct,
+                    "time": meta.get("regularMarketTime"),
+                }
+                for orig in y_to_orig.get(y_sym, [y_sym]):
+                    out[orig] = rec
+        return out
+
     # ------------------------------------------------------------------ parse
     def _parse(self, payload: Any, symbol: str, url: str) -> pd.DataFrame:
         try:
@@ -422,6 +528,11 @@ ALL_INDICES = "https://www.nseindia.com/api/allIndices"
 MARKET_WATCH = ("https://www.nseindia.com/api/NextApi/apiClient/marketWatchApi"
                 "?functionName=getIndicesData&symbol={q}")
 HOLIDAY_MASTER = "https://www.nseindia.com/api/holiday-master?type=trading"
+SYMBOL_QUOTE = ("https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+                "?functionName=getSymbolData&marketType=N&series=EQ&symbol={q}")
+INTEGRATED_FILINGS = ("https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+                      "?functionName=getIntegratedFilingData&symbol={q}")
+RESULTS_COMPARISON = "https://www.nseindia.com/api/results-comparision?symbol={q}"
 
 #: Special "index" names NSE accepts in the market-watch call that are not
 #: indices at all - notably the full F&O list, which is the tradeable universe.
@@ -456,6 +567,16 @@ class NseSource:
     # ---------------------------------------------------------------- history
     def fetch_ohlcv(self, symbol, timeframe="1d", start=None, end=None, limit=None) -> pd.DataFrame:
         return self.history.fetch_ohlcv(symbol, timeframe, start, end, limit)
+
+    def spark(
+        self,
+        symbols: Iterable[str],
+        interval: str = "1m",
+        range_str: str = "1d",
+        chunk_size: int = 20,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Batch-fetch intraday closes and last prices via Yahoo's spark endpoint."""
+        return self.history.fetch_spark(symbols, interval=interval, range_str=range_str, chunk_size=chunk_size)
 
     # --------------------------------------------------------------- universe
     def list_symbols(self) -> List[str]:
@@ -630,13 +751,125 @@ class NseSource:
             return None
         return int((close - now).total_seconds() // 60)
 
+    def symbol_quote(self, symbol: str) -> Dict[str, Any]:
+        """Per-symbol NSE quote, 4-level industry classification, PE and delivery %.
+
+        Adapted from ``heysanjeevv/market-lab`` (MIT): hits NSE's
+        ``getSymbolData`` endpoint. Useful as a direct fallback when
+        TradingView fundamentals omit NSE delivery %, sector P/E or classification.
+        """
+        sym = str(symbol).replace(".NS", "").upper().strip()
+        q = urllib.parse.quote(sym)
+        payload = self.http.get_json(SYMBOL_QUOTE.format(q=q))
+        try:
+            eq = (payload.get("equityResponse") or [])[0]
+        except (AttributeError, IndexError, TypeError) as exc:
+            raise DataError(f"NSE getSymbolData returned no equityResponse for {sym!r}") from exc
+        si = eq.get("secInfo") or {}
+        ti = eq.get("tradeInfo") or {}
+        pi = eq.get("priceInfo") or {}
+        md = eq.get("metaData") or {}
+        # NSE tradeInfo.totalMarketCap is reported in Rs crore on getSymbolData
+        # (totalMarketCap / 1e7 -> market_cap_cr if full INR, or check magnitude).
+        raw_mcap = _num(ti.get("totalMarketCap"))
+        return {
+            "symbol": sym,
+            "company_name": md.get("companyName") or sym,
+            "macro": si.get("macro"),
+            "sector": si.get("sector"),
+            "industry": si.get("industryInfo") or si.get("industry"),
+            "basic_industry": si.get("basicIndustry"),
+            "index": si.get("index"),
+            "pe": _num(si.get("pdSymbolPe")),
+            "sector_pe": _num(si.get("pdSectorPe")),
+            "market_cap": raw_mcap,
+            "ffmc": _num(ti.get("ffmc")),
+            "delivery_pct": _num(ti.get("deliveryToTradedQuantity")),
+            "volume": _num(ti.get("totalTradedVolume")),
+            "high_52w": _num(pi.get("yearHigh")),
+            "low_52w": _num(pi.get("yearLow")),
+            "ltp": _num(md.get("lastPrice")) or _num(ti.get("lastPrice")),
+            "pct_change": _num(md.get("pChange")),
+        }
+
+    def quarterly_filings(self, symbol: str, limit: int = 8) -> List[Dict[str, Any]]:
+        """Last ``limit`` quarters from NSE integrated filings (Consolidated preferred).
+
+        NSE reports filing figures in Rs lakh; values returned here are converted
+        to Rs crore (``income_cr``, ``pbt_cr``, ``profit_cr``).
+        """
+        sym = str(symbol).replace(".NS", "").upper().strip()
+        q = urllib.parse.quote(sym)
+        rows = self.http.get_json(INTEGRATED_FILINGS.format(q=q)) or []
+        if not isinstance(rows, list):
+            return []
+        by_q: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            qe = r.get("gfrQuaterEnded")
+            if not qe:
+                continue
+            kind = str(r.get("gfrConsolidated") or "")
+            cur = by_q.get(qe)
+            profit = _num(r.get("gfrNetProLoss"))
+            if cur is None or (kind == "Consolidated" and cur["kind"] != "Consolidated" and profit is not None):
+                by_q[qe] = {
+                    "quarter": qe,
+                    "kind": kind,
+                    "income": _num(r.get("gfrTotalIncome")),
+                    "pbt": _num(r.get("gfrProBefTax")),
+                    "profit": profit,
+                    "eps": _num(r.get("gfrErnPerShare")),
+                }
+        out: List[Dict[str, Any]] = []
+        for v in by_q.values():
+            try:
+                ts = pd.Timestamp(v["quarter"])
+            except Exception:  # noqa: BLE001
+                continue
+            out.append({
+                "date": ts.date().isoformat(),
+                "label": ts.strftime("%b %y"),
+                "kind": v["kind"],
+                "income_cr": round(v["income"] / 100.0, 2) if v["income"] is not None else None,
+                "pbt_cr": round(v["pbt"] / 100.0, 2) if v["pbt"] is not None else None,
+                "profit_cr": round(v["profit"] / 100.0, 2) if v["profit"] is not None else None,
+                "eps": v["eps"],
+            })
+        out.sort(key=lambda x: x["date"])
+        return out[-max(1, int(limit)):]
+
+    def balance_sheet_ratios(self, symbol: str) -> Dict[str, Any]:
+        """Debt/equity and interest-coverage ratios from NSE ``results-comparision``."""
+        sym = str(symbol).replace(".NS", "").upper().strip()
+        q = urllib.parse.quote(sym)
+        payload = self.http.get_json(RESULTS_COMPARISON.format(q=q)) or {}
+        rows = payload.get("resCmpData") if isinstance(payload, dict) else None
+        if not rows:
+            return {}
+        r = rows[0] or {}
+        raw_int = _num(r.get("re_int_new"))
+        raw_dep = _num(r.get("re_depr_und_exp"))
+        return {
+            "debt_to_equity": _num(r.get("re_debt_eqt_rat")),
+            "interest_coverage": _num(r.get("re_int_ser_cov")),
+            "as_of": r.get("re_to_dt"),
+            "interest_cr": round(raw_int / 100.0, 2) if raw_int is not None else None,
+            "depreciation_cr": round(raw_dep / 100.0, 2) if raw_dep is not None else None,
+        }
+
 
 # ------------------------------------------------------------------- helpers
 def _num(v: Any) -> Optional[float]:
-    """NSE mixes numbers, strings and '' for missing. Coerce or return None."""
+    """NSE mixes numbers, comma-formatted strings and '' for missing. Coerce or return None."""
     if v is None or v == "":
         return None
     try:
+        if isinstance(v, str):
+            v = v.replace(",", "").strip()
+            if not v or v in ("-", "--", "NA", "N/A"):
+                return None
         f = float(v)
     except (TypeError, ValueError):
         return None

@@ -116,12 +116,14 @@ class GlobalScanReport:
     delivery_meta: Dict[str, Any] = field(default_factory=dict)
     swing_option_overlays: List[SwingOptionOverlay] = field(default_factory=list)
     btst_watch: List[Dict[str, Any]] = field(default_factory=list)
+    sector_rs: List[Dict[str, Any]] = field(default_factory=list)
     errors: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "as_of_ist": self.as_of_ist,
             "index_ltp": self.index_ltp,
+            "sector_rs": self.sector_rs,
             "options": {
                 "strong_approved": [c.to_dict() for c in self.options_strong_approved],
                 "weak_approved": [c.to_dict() for c in self.options_weak_approved],
@@ -274,7 +276,37 @@ def _compute_btst_watch(
         try:
             return _btst_watch_from_quotes(fo_symbols, quote_feed, now=now_ist)
         except Exception as exc:  # noqa: BLE001 - the watch is informational
-            log.warning("BTST watch: live quotes failed (%s); using cached bars", exc)
+            log.warning("BTST watch: live quotes failed (%s); trying batch spark", exc)
+
+    # Batch Yahoo spark fast-path: 20 symbols per HTTP call gives live LTP vs prev_close
+    # without waiting on 40 sequential store.ohlcv() reads.
+    names = [str(s) for s in fo_symbols if str(s).upper() != "NIFTY"]
+    if names and hasattr(store, "source"):
+        try:
+            ysrc = store.source("yahoo_chart")
+            if hasattr(ysrc, "fetch_spark"):
+                sp = ysrc.fetch_spark(names, interval="1m", range_str="1d")
+                stamp = (now_ist or datetime.now(IST)).astimezone(IST).strftime("%H:%M")
+                spark_rows: List[Dict[str, Any]] = []
+                for sym, rec in sp.items():
+                    prev = rec.get("prev_close")
+                    cur = rec.get("ltp")
+                    if not (prev and cur and prev > 0 and cur > 0):
+                        continue
+                    chg = (float(cur) / float(prev) - 1.0) * 100.0
+                    if 1.0 <= chg <= 8.0:
+                        spark_rows.append({
+                            "symbol": sym,
+                            "prev_close": round(float(prev), 2),
+                            "current": round(float(cur), 2),
+                            "chg_pct": round(chg, 2),
+                            "as_of_ist": stamp,
+                        })
+                if spark_rows:
+                    return sorted(spark_rows, key=lambda r: -r["chg_pct"])
+        except Exception as exc:  # noqa: BLE001
+            log.debug("BTST watch: Yahoo spark fallback skipped (%s)", exc)
+
     rows: List[Dict[str, Any]] = []
     for sym in fo_symbols:
         if sym == "NIFTY":
@@ -331,6 +363,8 @@ def run_global_scan(
     fundamentals_fetcher: Optional[Callable[..., Dict[str, FundamentalSnapshot]]] = None,
     now_ist: Optional[datetime] = None,
     index_symbols: Optional[Sequence[str]] = None,
+    include_sector_rs: bool = False,
+    include_news: bool = False,
 ) -> GlobalScanReport:
     """Execute all live tvlab scanners once and return a unified :class:`GlobalScanReport`."""
     now = now_ist or datetime.now(IST)
@@ -369,14 +403,38 @@ def run_global_scan(
             cfg_intraday, top_n=top_fo, store=st, nse_source=nse_source, indices=idx_list,
         ) if not use_cache else None)
     )
+
+    sector_table: List[Dict[str, Any]] = []
+    sector_ctx: Dict[str, Dict[str, Any]] = {}
+    if include_sector_rs:
+        try:
+            from .sector import build_symbol_sector_context  # noqa: PLC0415
+
+            nse_src = nse_source
+            if nse_src is None and hasattr(st, "source"):
+                try:
+                    nse_src = st.source("nse")
+                except Exception:  # noqa: BLE001
+                    nse_src = None
+            sector_ctx, sector_table = build_symbol_sector_context(
+                opt_syms or (), st, nse_source=nse_src, use_cache=use_cache,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("global scan sector RS skipped (%s)", exc)
+
     strong_rows: List[OptionScanCandidate] = []
     weak_rows: List[OptionScanCandidate] = []
     try:
         strong_rows, err_s = scan_live_options(
             cfg_intraday, opt_syms, store=st, http=cached_http,
-            rules=OptionFilterConfig(capital=capital),
+            rules=OptionFilterConfig(
+                capital=capital,
+                include_sector_rs=include_sector_rs,
+                include_news=include_news,
+            ),
             use_cache=use_cache, signal_engine="both", top_fo=0 if opt_syms else top_fo,
             nse_source=nse_source, index_net_writer_bias=nifty_writer_bias,
+            sector_context=sector_ctx or None,
         )
         for k, v in err_s.items():
             errors[f"options:{k}"] = v
@@ -387,10 +445,15 @@ def run_global_scan(
         # Reuse warm DataStore & cached ChainHttp from Pass 1 so Pass 2 is near-instant
         weak_rows, _ = scan_live_options(
             cfg_intraday, opt_syms, store=st, http=cached_http,
-            rules=OptionFilterConfig.weak(capital=capital),
+            rules=OptionFilterConfig.weak(
+                capital=capital,
+                include_sector_rs=include_sector_rs,
+                include_news=include_news,
+            ),
             use_cache=True if not use_cache and strong_rows else use_cache,
             signal_engine="both", top_fo=0 if opt_syms else top_fo,
             nse_source=nse_source, index_net_writer_bias=nifty_writer_bias,
+            sector_context=sector_ctx or None,
         )
     except Exception as exc:  # noqa: BLE001
         errors["options_weak"] = f"{type(exc).__name__}: {exc}"
@@ -420,6 +483,9 @@ def run_global_scan(
             watchlist_cfg=DeliveryWatchlistConfig(), scan_cfg=scfg,
             nse_source=nse_source, fundamentals_fetcher=fundamentals_fetcher,
             now_ist=now, include_live_bar=include_live_bar,
+            include_sector_rs=include_sector_rs,
+            include_news=include_news,
+            sector_rows=sector_table or None,
         )
         deliv_selected = [r for r in deliv_rows if r.portfolio_selected]
         deliv_approved = [r for r in deliv_rows if r.approved and not r.portfolio_selected]
@@ -456,5 +522,6 @@ def run_global_scan(
         delivery_meta=deliv_meta,
         swing_option_overlays=overlays,
         btst_watch=btst_watch,
+        sector_rs=sector_table,
         errors=errors,
     )

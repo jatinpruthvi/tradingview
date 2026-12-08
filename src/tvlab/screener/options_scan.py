@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -155,6 +155,10 @@ class OptionFilterConfig:
     max_iv_pctile: Optional[float] = None
     iv_pctile_window: int = 60
     iv_pctile_min_sessions: int = 5
+    #: Advisory sector relative strength (1D / 1W vs NIFTY 50) + Google News RSS
+    #: catalyst alerts (RESULTS / POLICY). Opt-in so offline tests never hit the network.
+    include_sector_rs: bool = False
+    include_news: bool = False
 
     def effective_liquidity_floors(self, is_index: bool) -> Tuple[int, int, float]:
         """Return ``(min_volume, min_oi, max_spread_pct)`` for index vs stock contracts."""
@@ -265,6 +269,12 @@ class OptionScanCandidate:
     iv_source: Optional[str] = None
     feed_health: Optional[str] = None
     setup: str = "ORB"
+    sector: Optional[str] = None
+    sector_rs_1d: Optional[float] = None
+    sector_rs_1w: Optional[float] = None
+    sector_status: Optional[str] = None
+    news_tag: Optional[str] = None
+    news_alert: Optional[str] = None
     approved: bool = False
     vetoes: Tuple[str, ...] = field(default_factory=tuple)
     score: float = 0.0
@@ -663,6 +673,12 @@ def evaluate_option_candidate(
     iv_pctile_rank: Optional[float] = None,
     chain_panel: Optional[pd.DataFrame] = None,
     as_of: Optional[date] = None,
+    sector: Optional[str] = None,
+    sector_rs_1d: Optional[float] = None,
+    sector_rs_1w: Optional[float] = None,
+    sector_status: Optional[str] = None,
+    news_tag: Optional[str] = None,
+    news_alert: Optional[str] = None,
 ) -> OptionScanCandidate:
     """Apply all live-execution rules to one candidate and score it."""
     cfg = rules or OptionFilterConfig()
@@ -786,7 +802,7 @@ def evaluate_option_candidate(
             vetoes.append(f"low_option_oi({opt_oi}<{eff_min_oi})")
         if spread is not None and float(spread) > eff_max_spread:
             vetoes.append(f"wide_option_spread({spread:.2f}%>{eff_max_spread:.2f}%)")
-        if iv_rv is not None and iv_rv > cfg.max_iv_rv_ratio:
+        if cfg.max_iv_rv_ratio is not None and iv_rv is not None and iv_rv > cfg.max_iv_rv_ratio:
             vetoes.append(f"iv_too_rich(iv_rv={iv_rv:.2f}>{cfg.max_iv_rv_ratio:.2f})")
         if (
             eff_iv_pctile is None
@@ -957,6 +973,12 @@ def evaluate_option_candidate(
         iv_source=opt.get("iv_source"),
         feed_health=feed_health,
         setup=setup,
+        sector=sector,
+        sector_rs_1d=sector_rs_1d,
+        sector_rs_1w=sector_rs_1w,
+        sector_status=sector_status,
+        news_tag=news_tag,
+        news_alert=news_alert,
         approved=approved,
         vetoes=tuple(vetoes),
         score=score,
@@ -1230,6 +1252,8 @@ def scan_live_options(
     index_net_writer_bias: Optional[int] = None,
     index_intraday_side: Optional[int] = None,
     chain_panel: Optional[pd.DataFrame] = None,
+    sector_context: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    news_http: Optional[Any] = None,
 ) -> Tuple[List[OptionScanCandidate], Dict[str, str]]:
     """Run the 2-stage ORB/Donchian + Option-Chain screener across NSE/index symbols."""
     rules = rules or OptionFilterConfig()
@@ -1317,8 +1341,27 @@ def scan_live_options(
             elif res is not None:
                 stage1[s] = res
 
+    # Optional sector relative strength context (one Nifty 500 CSV + sector index bars)
+    sec_ctx: Mapping[str, Mapping[str, Any]] = sector_context or {}
+    if not sec_ctx and rules.include_sector_rs:
+        try:
+            from .sector import build_symbol_sector_context  # noqa: PLC0415
+
+            nse_src = nse_source
+            if nse_src is None:
+                try:
+                    nse_src = store.source("nse")
+                except Exception:  # noqa: BLE001
+                    nse_src = None
+            sec_ctx, _ = build_symbol_sector_context(
+                raw_syms, store, nse_source=nse_src, use_cache=use_cache,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("sector RS context unavailable (%s)", exc)
+
     # Stage 2: politely fetch delivery + option chains ONLY for Stage-1 survivors
     candidates: List[OptionScanCandidate] = []
+    news_cache: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
     idx_writer_bias = index_net_writer_bias
     idx_bias_checked = idx_writer_bias is not None
     for sym in raw_syms:
@@ -1326,6 +1369,7 @@ def scan_live_options(
         if st is None:
             continue
         is_idx = st["is_idx"]
+        sec_info = sec_ctx.get(sym) or sec_ctx.get(sym.upper()) or {}
         prev_deliv: Optional[float] = None
         deliv_q: Optional[float] = None
         deliv_fetched = False
@@ -1389,7 +1433,7 @@ def scan_live_options(
                 if (rec and side != 0) else None
             )
 
-            candidates.append(evaluate_option_candidate(
+            cand = evaluate_option_candidate(
                 symbol=sym,
                 as_of_ist=st["as_of_ist"],
                 spot=st["last"],
@@ -1418,6 +1462,29 @@ def scan_live_options(
                 index_intraday_side=idx_intraday_side,
                 chain_panel=chain_panel,
                 as_of=as_of_date,
-            ))
+                sector=sec_info.get("sector"),
+                sector_rs_1d=sec_info.get("sector_rs_1d"),
+                sector_rs_1w=sec_info.get("sector_rs_1w"),
+                sector_status=sec_info.get("sector_status"),
+            )
+            if rules.include_news and not is_idx and (
+                cand.approved
+                or (cand.option_ltp is not None and cand.wall_flow in ("CALL_SHORT_COVERING", "PUT_SHORT_COVERING"))
+            ):
+                if sym not in news_cache:
+                    n_tag, n_alert = None, None
+                    try:
+                        from ..data.news import fetch_stock_news, summarize_news_catalysts  # noqa: PLC0415
+
+                        hl = fetch_stock_news(sym, days=7, limit=5, http=news_http)
+                        summ = summarize_news_catalysts(hl)
+                        n_tag, n_alert = summ.top_tag, summ.alert
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("%s news fetch failed (%s)", sym, exc)
+                    news_cache[sym] = (n_tag, n_alert)
+                n_tag, n_alert = news_cache[sym]
+                if n_tag or n_alert:
+                    cand = replace(cand, news_tag=n_tag, news_alert=n_alert)
+            candidates.append(cand)
 
     return rank_option_candidates(candidates), errors

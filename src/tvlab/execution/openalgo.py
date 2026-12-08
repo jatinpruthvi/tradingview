@@ -1,0 +1,520 @@
+"""OpenAlgo Analyzer Mode (sandbox/paper trading) HTTP REST bridge.
+
+Integrates ``tvlab`` scanners with a locally running `marketcalls/openalgo`
+server over HTTP REST (``/api/v1/*``), without importing or copying any AGPL
+server code into ``tvlab``.
+
+Safety-first design
+-------------------
+OpenAlgo routes orders to its internal simulation database (``sandbox.db``)
+when **Analyzer Mode** is enabled, while still streaming live broker prices.
+By default (:attr:`OpenAlgoConfig.require_analyzer` ``= True``), this client
+verifies ``POST /api/v1/analyzer`` returns ``analyze_mode == true`` before
+submitting *any* order or closing positions, and refuses to proceed if live
+broker routing is active.
+
+Configuration resolution order
+------------------------------
+1. Explicit arguments passed to :func:`load_openalgo_config`
+2. Environment variables: ``OPENALGO_HOST``, ``OPENALGO_API_KEY``,
+   ``OPENALGO_STRATEGY``
+3. ``KEY=VALUE`` env file (checked in order: ``OPENALGO_ENV_FILE``,
+   ``data/cache/openalgo.env``, ``data/cache/creds.env``)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from ..backtest.option_costs import resolve_lot_size
+from ..config import REPO_ROOT
+from ..data.base import DataError
+
+log = logging.getLogger(__name__)
+
+DEFAULT_OPENALGO_HOST = "http://127.0.0.1:5000"
+DEFAULT_OPENALGO_ENV_PATHS: Tuple[Path, ...] = (
+    REPO_ROOT / "data" / "cache" / "openalgo.env",
+    REPO_ROOT / "data" / "cache" / "creds.env",
+)
+
+JsonPostFn = Callable[[str, Dict[str, Any], float], Dict[str, Any]]
+
+
+class OpenAlgoError(DataError):
+    """Raised when the OpenAlgo server is unreachable or returns an error."""
+
+
+class OpenAlgoSafetyError(OpenAlgoError):
+    """Raised when Analyzer Mode is OFF and live trading would otherwise occur."""
+
+
+@dataclass(frozen=True)
+class OpenAlgoConfig:
+    """Connection and safety settings for a local OpenAlgo instance."""
+
+    api_key: str
+    host: str = DEFAULT_OPENALGO_HOST
+    strategy: str = "tvlab"
+    require_analyzer: bool = True
+    timeout: float = 15.0
+
+    @property
+    def base_url(self) -> str:
+        return self.host.rstrip("/") + "/api/v1"
+
+
+def _parse_env_file(path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not path.exists():
+        return out
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                out[k] = v
+    except OSError as exc:
+        log.debug("could not read env file %s (%s)", path, exc)
+    return out
+
+
+def load_openalgo_config(
+    *,
+    host: Optional[str] = None,
+    api_key: Optional[str] = None,
+    strategy: Optional[str] = None,
+    env_file: Optional[Path] = None,
+    require_analyzer: bool = True,
+) -> OpenAlgoConfig:
+    """Resolve OpenAlgo host & API key from args, env vars, or gitignored env files."""
+    file_vals: Dict[str, str] = {}
+    candidates: List[Path] = []
+    if env_file is not None:
+        candidates.append(env_file)
+    env_override = os.getenv("OPENALGO_ENV_FILE", "").strip()
+    if env_override:
+        candidates.append(Path(env_override))
+    candidates.extend(DEFAULT_OPENALGO_ENV_PATHS)
+
+    for p in candidates:
+        parsed = _parse_env_file(p)
+        for k, v in parsed.items():
+            file_vals.setdefault(k, v)
+
+    resolved_key = (
+        (api_key or "").strip()
+        or os.getenv("OPENALGO_API_KEY", "").strip()
+        or file_vals.get("OPENALGO_API_KEY", "").strip()
+    )
+    resolved_host = (
+        (host or "").strip()
+        or os.getenv("OPENALGO_HOST", "").strip()
+        or file_vals.get("OPENALGO_HOST", "").strip()
+        or DEFAULT_OPENALGO_HOST
+    )
+    resolved_strategy = (
+        (strategy or "").strip()
+        or os.getenv("OPENALGO_STRATEGY", "").strip()
+        or file_vals.get("OPENALGO_STRATEGY", "").strip()
+        or "tvlab"
+    )
+    if not resolved_key:
+        raise OpenAlgoError(
+            "OpenAlgo API key not configured. Set OPENALGO_API_KEY in the environment "
+            f"or add OPENALGO_API_KEY=<your_key> to {DEFAULT_OPENALGO_ENV_PATHS[0]}."
+        )
+    return OpenAlgoConfig(
+        api_key=resolved_key,
+        host=resolved_host,
+        strategy=resolved_strategy,
+        require_analyzer=require_analyzer,
+    )
+
+
+def _default_post_json(url: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise OpenAlgoError(f"OpenAlgo HTTP {exc.code} from {url}: {err_body}") from exc
+    except urllib.error.URLError as exc:
+        raise OpenAlgoError(
+            f"Could not reach OpenAlgo at {url}: {exc.reason}. "
+            "Start your local OpenAlgo server (default http://127.0.0.1:5000)."
+        ) from exc
+
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise OpenAlgoError(f"OpenAlgo {url} returned non-JSON: {raw[:200]!r}") from exc
+    if not isinstance(data, dict):
+        raise OpenAlgoError(f"OpenAlgo {url} returned unexpected payload type {type(data).__name__}")
+    return data
+
+
+def format_openalgo_nfo_symbol(
+    symbol: str,
+    expiry: str,
+    strike: float,
+    option_type: str,
+) -> str:
+    """Format an NSE option into OpenAlgo's NFO symbology: ``BASEDDMMMYYSTRIKECE|PE``.
+
+    Example: ``("M&M", "29-Dec-2026", 3400.0, "CE") -> "M&M29DEC263400CE"``.
+    """
+    base = str(symbol).replace(".NS", "").upper().strip()
+    opt = str(option_type).upper().strip()
+    if opt not in ("CE", "PE"):
+        raise OpenAlgoError(f"Invalid option_type {option_type!r}; expected 'CE' or 'PE'")
+
+    dt: Optional[datetime] = None
+    exp_s = str(expiry).strip()
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d%b%Y", "%d%b%y", "%d-%m-%Y"):
+        try:
+            dt = datetime.strptime(exp_s, fmt)
+            break
+        except ValueError:
+            continue
+    if dt is None:
+        raise OpenAlgoError(f"Could not parse expiry date {expiry!r}")
+    exp_tok = dt.strftime("%d%b%y").upper()
+
+    k_val = float(strike)
+    k_str = str(int(round(k_val))) if abs(k_val - round(k_val)) < 1e-6 else f"{k_val:g}"
+    return f"{base}{exp_tok}{k_str}{opt}"
+
+
+@dataclass(frozen=True)
+class OpenAlgoOrderRequest:
+    """Normalized OpenAlgo ``/api/v1/placeorder`` payload with tvlab risk context."""
+
+    symbol: str
+    exchange: str          # "NFO" | "NSE"
+    action: str            # "BUY" | "SELL"
+    quantity: int
+    pricetype: str = "LIMIT"   # "LIMIT" | "MARKET" | "SL" | "SL-M"
+    product: str = "MIS"       # "MIS" | "NRML" | "CNC"
+    price: float = 0.0
+    trigger_price: float = 0.0
+    disclosed_quantity: int = 0
+    strategy: str = "tvlab"
+    # Advisory metadata (not sent to placeorder, shown in dry-run/logs)
+    underlying: Optional[str] = None
+    setup: Optional[str] = None
+    tier: Optional[str] = None
+    spot_stop: Optional[float] = None
+    option_stop: Optional[float] = None
+    option_target: Optional[float] = None
+
+    def to_placeorder_payload(self, api_key: str) -> Dict[str, Any]:
+        px = round(float(self.price), 2) if self.pricetype.upper() != "MARKET" else 0.0
+        trig = round(float(self.trigger_price), 2) if self.trigger_price else 0.0
+        return {
+            "apikey": api_key,
+            "strategy": self.strategy,
+            "symbol": self.symbol,
+            "action": self.action.upper(),
+            "exchange": self.exchange.upper(),
+            "pricetype": self.pricetype.upper(),
+            "product": self.product.upper(),
+            "quantity": int(self.quantity),
+            "price": px,
+            "trigger_price": trig,
+            "disclosed_quantity": int(self.disclosed_quantity),
+        }
+
+    def summary_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def order_from_option_candidate(
+    cand: Any,
+    *,
+    strategy: str = "tvlab",
+    product: str = "MIS",
+    pricetype: str = "LIMIT",
+    lots_override: Optional[int] = None,
+    lot_map: Optional[Mapping[str, int]] = None,
+    tier: Optional[str] = None,
+) -> OpenAlgoOrderRequest:
+    """Convert an approved ``OptionScanCandidate`` (or ``SwingOptionOverlay``) into an NFO BUY order."""
+    expiry = getattr(cand, "expiry", None)
+    strike = getattr(cand, "strike", None)
+    opt_type = getattr(cand, "option_type", None) or "CE"
+    if not expiry or strike is None:
+        raise OpenAlgoError(f"{getattr(cand, 'symbol', '?')}: missing option expiry/strike")
+
+    nfo_sym = format_openalgo_nfo_symbol(cand.symbol, expiry, float(strike), opt_type)
+    lot_sz = getattr(cand, "lot_size", None) or resolve_lot_size(cand.symbol, lot_map=lot_map)
+    if not lot_sz or lot_sz <= 0:
+        raise OpenAlgoError(f"{cand.symbol}: unknown F&O lot size (pass --lot-size or lot_map)")
+
+    lots = int(lots_override) if lots_override is not None else int(getattr(cand, "recommended_lots", None) or 1)
+    qty = max(1, lots) * int(lot_sz)
+
+    limit_px = getattr(cand, "opt_entry_limit", None)
+    ltp_px = getattr(cand, "option_ltp", None)
+    ref_px = limit_px if limit_px is not None else ltp_px
+    pt = pricetype.upper().strip()
+    if pt != "MARKET" and (ref_px is None or float(ref_px) <= 0):
+        raise OpenAlgoError(f"{cand.symbol} ({nfo_sym}): no valid option price for LIMIT order")
+
+    sl_px = getattr(cand, "entry_prem_stop", None)
+    if sl_px is None:
+        sl_px = getattr(cand, "premium_stop", None)
+    tp_px = getattr(cand, "entry_prem_target", None)
+    if tp_px is None:
+        tp_px = getattr(cand, "premium_target", None)
+
+    return OpenAlgoOrderRequest(
+        symbol=nfo_sym,
+        exchange="NFO",
+        action="BUY",
+        quantity=qty,
+        pricetype=pt,
+        product=product.upper().strip(),
+        price=round(float(ref_px), 2) if (pt != "MARKET" and ref_px is not None) else 0.0,
+        strategy=strategy,
+        underlying=str(cand.symbol).upper(),
+        setup=getattr(cand, "setup", None),
+        tier=tier,
+        spot_stop=getattr(cand, "underlying_stop", None),
+        option_stop=sl_px,
+        option_target=tp_px,
+    )
+
+
+def order_from_delivery_candidate(
+    cand: Any,
+    *,
+    strategy: str = "tvlab",
+    product: str = "CNC",
+    pricetype: str = "LIMIT",
+    shares_override: Optional[int] = None,
+) -> OpenAlgoOrderRequest:
+    """Convert an approved ``DeliverySwingCandidate`` into an NSE equity BUY order."""
+    qty = int(shares_override) if shares_override is not None else int(getattr(cand, "recommended_shares", 0) or 0)
+    if qty <= 0:
+        raise OpenAlgoError(f"{cand.symbol}: recommended_shares is 0; pass --qty or raise capital")
+    px = getattr(cand, "entry_max_open", None) or getattr(cand, "close", None)
+    pt = pricetype.upper().strip()
+    if pt != "MARKET" and (px is None or float(px) <= 0):
+        raise OpenAlgoError(f"{cand.symbol}: missing entry price for delivery LIMIT order")
+    return OpenAlgoOrderRequest(
+        symbol=str(cand.symbol).replace(".NS", "").upper().strip(),
+        exchange="NSE",
+        action="BUY",
+        quantity=qty,
+        pricetype=pt,
+        product=product.upper().strip(),
+        price=round(float(px), 2) if (pt != "MARKET" and px is not None) else 0.0,
+        strategy=strategy,
+        underlying=str(cand.symbol).upper(),
+        setup=getattr(cand, "setup", None),
+        tier="DELIVERY",
+        spot_stop=getattr(cand, "stop_price", None),
+        option_stop=getattr(cand, "stop_price", None),
+        option_target=getattr(cand, "target_price", None),
+    )
+
+
+class OpenAlgoClient:
+    """HTTP client for OpenAlgo v1 REST endpoints with strict Analyzer Mode guard."""
+
+    def __init__(
+        self,
+        config: OpenAlgoConfig,
+        *,
+        poster: Optional[JsonPostFn] = None,
+    ) -> None:
+        self.config = config
+        self._post: JsonPostFn = poster or _default_post_json
+
+    def _call(self, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        url = f"{self.config.base_url}/{path.lstrip('/')}"
+        body = {"apikey": self.config.api_key}
+        if payload:
+            body.update(payload)
+        resp = self._post(url, body, self.config.timeout)
+        status = str(resp.get("status") or "").lower()
+        if status == "error":
+            msg = resp.get("message") or resp.get("error") or str(resp)
+            raise OpenAlgoError(f"OpenAlgo {path} returned error: {msg}")
+        return resp
+
+    # -------------------------------------------------------- analyzer guard
+    def analyzer_status(self) -> Dict[str, Any]:
+        """Return OpenAlgo analyzer status dict (e.g. ``analyze_mode``, ``mode``)."""
+        resp = self._call("analyzer")
+        data = resp.get("data")
+        if isinstance(data, dict):
+            return data
+        return resp
+
+    def set_analyzer_mode(self, enabled: bool = True) -> Dict[str, Any]:
+        """Toggle OpenAlgo Analyzer Mode via ``/api/v1/analyzer/toggle``."""
+        try:
+            resp = self._call("analyzer/toggle", {"mode": bool(enabled)})
+        except OpenAlgoError:
+            resp = self._call("analyzer", {"mode": bool(enabled)})
+        data = resp.get("data")
+        return data if isinstance(data, dict) else resp
+
+    def ensure_analyzer_mode(self, *, auto_enable: bool = False) -> Dict[str, Any]:
+        """Verify Analyzer Mode is ON; optionally enable it, else raise ``OpenAlgoSafetyError``."""
+        st = self.analyzer_status()
+        is_on = bool(st.get("analyze_mode")) or str(st.get("mode") or "").lower() == "analyze"
+        if not is_on and auto_enable:
+            self.set_analyzer_mode(True)
+            st = self.analyzer_status()
+            is_on = bool(st.get("analyze_mode")) or str(st.get("mode") or "").lower() == "analyze"
+        if not is_on:
+            raise OpenAlgoSafetyError(
+                "REFUSED: OpenAlgo Analyzer Mode is OFF (live broker execution is active). "
+                "Enable Analyzer Mode in OpenAlgo or pass --enable-analyzer to switch "
+                "OpenAlgo into paper/sandbox mode before sending orders."
+            )
+        return st
+
+    # ----------------------------------------------------------- account info
+    def funds(self) -> Dict[str, Any]:
+        resp = self._call("funds")
+        data = resp.get("data")
+        return data if isinstance(data, dict) else resp
+
+    def orderbook(self) -> Dict[str, Any]:
+        resp = self._call("orderbook")
+        data = resp.get("data")
+        return data if isinstance(data, dict) else resp
+
+    def tradebook(self) -> List[Dict[str, Any]]:
+        resp = self._call("tradebook")
+        data = resp.get("data")
+        return list(data) if isinstance(data, list) else []
+
+    def positionbook(self) -> List[Dict[str, Any]]:
+        resp = self._call("positionbook")
+        data = resp.get("data")
+        return list(data) if isinstance(data, list) else []
+
+    def lookup_symbol(self, symbol: str, exchange: str = "NSE") -> Dict[str, Any]:
+        resp = self._call("symbol", {"symbol": symbol, "exchange": exchange})
+        data = resp.get("data")
+        return data if isinstance(data, dict) else resp
+
+    # ---------------------------------------------------------- order routing
+    def place_order(
+        self,
+        order: OpenAlgoOrderRequest,
+        *,
+        auto_enable_analyzer: bool = False,
+    ) -> Dict[str, Any]:
+        """Submit an order to OpenAlgo after verifying Analyzer Mode when guarded."""
+        if self.config.require_analyzer:
+            self.ensure_analyzer_mode(auto_enable=auto_enable_analyzer)
+        payload = order.to_placeorder_payload(self.config.api_key)
+        return self._call("placeorder", payload)
+
+    def cancel_order(self, order_id: str) -> Dict[str, Any]:
+        return self._call("cancelorder", {"orderid": str(order_id)})
+
+    def close_position(
+        self,
+        *,
+        strategy: Optional[str] = None,
+        auto_enable_analyzer: bool = False,
+    ) -> Dict[str, Any]:
+        """Square off open positions for ``strategy`` (guarded by Analyzer Mode check)."""
+        if self.config.require_analyzer:
+            self.ensure_analyzer_mode(auto_enable=auto_enable_analyzer)
+        return self._call("closeposition", {"strategy": strategy or self.config.strategy})
+
+
+def _existing_active_keys(client: OpenAlgoClient) -> set[Tuple[str, str]]:
+    """Keys ``(SYMBOL, EXCHANGE)`` already open/completed in orderbook or open in positions."""
+    keys: set[Tuple[str, str]] = set()
+    try:
+        ob = client.orderbook()
+        for o in ob.get("orders") or []:
+            st = str(o.get("order_status") or "").lower()
+            if st in ("open", "pending", "complete", "trigger pending", "after market order req received"):
+                keys.add((str(o.get("symbol") or "").upper(), str(o.get("exchange") or "").upper()))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for p in client.positionbook():
+            qty = float(p.get("quantity") or p.get("netqty") or 0.0)
+            if abs(qty) > 0:
+                keys.add((str(p.get("symbol") or "").upper(), str(p.get("exchange") or "").upper()))
+    except Exception:  # noqa: BLE001
+        pass
+    return keys
+
+
+def execute_paper_orders(
+    client: OpenAlgoClient,
+    orders: Sequence[OpenAlgoOrderRequest],
+    *,
+    dry_run: bool = True,
+    skip_duplicates: bool = True,
+    auto_enable_analyzer: bool = False,
+) -> List[Dict[str, Any]]:
+    """Preview or submit ``orders`` to OpenAlgo Analyzer Mode safely."""
+    if not orders:
+        return []
+
+    existing: set[Tuple[str, str]] = set()
+    if not dry_run:
+        if client.config.require_analyzer:
+            client.ensure_analyzer_mode(auto_enable=auto_enable_analyzer)
+        if skip_duplicates:
+            existing = _existing_active_keys(client)
+
+    results: List[Dict[str, Any]] = []
+    for req in orders:
+        key = (req.symbol.upper(), req.exchange.upper())
+        row = req.summary_dict()
+        if dry_run:
+            row["execution_status"] = "DRY_RUN"
+            row["orderid"] = None
+            results.append(row)
+            continue
+
+        if skip_duplicates and key in existing:
+            row["execution_status"] = "SKIPPED_DUPLICATE"
+            row["orderid"] = None
+            results.append(row)
+            continue
+
+        resp = client.place_order(req, auto_enable_analyzer=auto_enable_analyzer)
+        existing.add(key)
+        row["execution_status"] = "SUBMITTED_ANALYZER"
+        row["orderid"] = resp.get("orderid") or (resp.get("data") or {}).get("orderid")
+        row["response"] = resp
+        results.append(row)
+    return results

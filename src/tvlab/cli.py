@@ -1984,6 +1984,186 @@ def nse_holidays(market, style, config, index, days) -> None:
     console.print(t)
 
 
+@nse.command("spark")
+@click.option("--symbols", required=True, help="comma-separated NSE symbols or indices")
+@click.option("--interval", default="1m", show_default=True, help="bar interval (1m, 5m, 15m, 1d)")
+@click.option("--range", "range_str", default="1d", show_default=True, help="Yahoo range window (1d, 5d)")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def nse_spark(symbols, interval, range_str, as_json) -> None:
+    """Batch-fetch live quotes & intraday closes via Yahoo's spark endpoint (20/call)."""
+    import json as _json
+
+    cfg = _cfg("indian_equities", "intraday", None, ())
+    syms = [s.strip() for s in symbols.split(",") if s.strip()]
+    res = _nse_src(cfg).spark(syms, interval=interval, range_str=range_str)
+    if as_json:
+        out = {
+            k: {
+                "yahoo_symbol": v.get("yahoo_symbol"),
+                "ltp": v.get("ltp"),
+                "prev_close": v.get("prev_close"),
+                "pct_change": v.get("pct_change"),
+                "bars": int(len(v["closes"])) if v.get("closes") is not None else 0,
+            }
+            for k, v in res.items()
+        }
+        click.echo(_json.dumps(out, indent=2))
+        return
+
+    t = Table(title=f"Yahoo batch spark ({len(res)}/{len(syms)} symbols)")
+    for col, justify in (("symbol", "left"), ("yahoo_ticker", "left"), ("ltp", "right"),
+                         ("prev_close", "right"), ("chg%", "right"), ("bars", "right")):
+        t.add_column(col, justify=justify)
+    for s in syms:
+        r = res.get(s) or {}
+        pct = r.get("pct_change")
+        colour = "green" if (pct or 0) > 0 else ("red" if (pct or 0) < 0 else "white")
+        t.add_row(
+            s, str(r.get("yahoo_symbol") or "-"), _cell(r.get("ltp")),
+            _cell(r.get("prev_close")), f"[{colour}]{_cell(pct)}[/]",
+            str(len(r["closes"])) if r.get("closes") is not None else "0",
+        )
+    console.print(t)
+
+
+@nse.command("news")
+@click.argument("symbol", required=False, default=None)
+@click.option("--sector", default=None, help="sector query (e.g. Pharma, Defence, Bank)")
+@click.option("--days", default=14, show_default=True, help="lookback window in days")
+@click.option("--limit", default=10, show_default=True, help="max headlines to display")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def nse_news(symbol, sector, days, limit, as_json) -> None:
+    """Recent India Google News RSS headlines tagged RESULTS / POLICY / NEWS."""
+    import json as _json
+    from .data.news import fetch_market_news, fetch_sector_news, fetch_stock_news, summarize_news_catalysts
+
+    if symbol:
+        items = fetch_stock_news(symbol, days=days, limit=limit)
+        heading = f"Google News RSS — {symbol.upper()}"
+    elif sector:
+        items = fetch_sector_news(sector, days=days, limit=limit)
+        heading = f"Google News RSS — Sector: {sector}"
+    else:
+        items = fetch_market_news(days=days, limit=limit)
+        heading = "Google News RSS — India Market"
+
+    summary = summarize_news_catalysts(items)
+    if as_json:
+        click.echo(_json.dumps({
+            "alert": summary.alert,
+            "top_tag": summary.top_tag,
+            "results_count": summary.results_count,
+            "policy_count": summary.policy_count,
+            "headlines": items,
+        }, indent=2))
+        return
+
+    if not items:
+        console.print("[dim]no recent headlines matched[/dim]")
+        return
+    if summary.alert:
+        console.print(f"[yellow]Catalyst Alert:[/yellow] {summary.alert}\n")
+    t = Table(title=heading)
+    for col, justify in (("tag", "center"), ("age_h", "right"), ("source", "left"), ("headline", "left")):
+        t.add_column(col, justify=justify)
+    for it in items:
+        tag = it.get("tag") or "NEWS"
+        col = "bold red" if tag == "POLICY" else ("bold cyan" if tag == "RESULTS" else "dim")
+        age = f"{it['age_hours']:.0f}h" if it.get("age_hours") is not None else "-"
+        t.add_row(f"[{col}]{tag}[/]", age, str(it.get("source") or "-"), str(it.get("title") or ""))
+    console.print(t)
+
+
+@nse.command("sectors")
+@click.option("--cached", is_flag=True, help="reuse cached daily index bars")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def nse_sectors(cached, as_json) -> None:
+    """NSE sector rotation vs NIFTY 50 across 1D, 1W, 1M and 3M windows."""
+    import json as _json
+    from .data.store import DataStore
+    from .screener.sector import compute_sector_rs
+
+    cfg = _cfg("indian_equities", "position", None, ())
+    st = DataStore(cfg)
+    src = _nse_src(cfg)
+    rows = compute_sector_rs(st, nse_source=src, use_cache=cached)
+    if as_json:
+        click.echo(_json.dumps(rows, indent=2))
+        return
+
+    t = Table(title="NSE Sector Relative Strength vs NIFTY 50")
+    for col, justify in (("sector", "left"), ("status", "center"),
+                         ("ret_1d%", "right"), ("rs_1d%", "right"),
+                         ("ret_1w%", "right"), ("rs_1w%", "right"),
+                         ("ret_1m%", "right"), ("rs_1m%", "right")):
+        t.add_column(col, justify=justify)
+    for r in rows:
+        st_lbl = str(r["status"])
+        st_col = "green" if st_lbl == "LEADING" else ("red" if st_lbl == "LAGGING" else "yellow")
+        t.add_row(
+            r["sector"], f"[{st_col}]{st_lbl}[/]",
+            _cell(r["ret_1d"]), _cell(r["rs_vs_nifty_1d"]),
+            _cell(r["ret_1w"]), _cell(r["rs_vs_nifty_1w"]),
+            _cell(r["ret_1m"]), _cell(r["rs_vs_nifty_1m"]),
+        )
+    console.print(t)
+
+
+@nse.command("filing")
+@click.argument("symbol")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def nse_filing(symbol, as_json) -> None:
+    """Direct NSE quote, 8-quarter integrated filings, D/E & ICR, and recent news."""
+    import json as _json
+    from .data.news import fetch_stock_news, summarize_news_catalysts
+
+    cfg = _cfg("indian_equities", "position", None, ())
+    src = _nse_src(cfg)
+    sym = symbol.replace(".NS", "").upper().strip()
+    quote = src.symbol_quote(sym)
+    quarters = src.quarterly_filings(sym, limit=8)
+    ratios = src.balance_sheet_ratios(sym)
+    headlines = fetch_stock_news(sym, company=quote.get("company_name"), days=14, limit=5)
+    news_sum = summarize_news_catalysts(headlines)
+
+    if as_json:
+        click.echo(_json.dumps({
+            "quote": quote,
+            "balance_sheet_ratios": ratios,
+            "quarterly_filings": quarters,
+            "news_alert": news_sum.alert,
+            "headlines": headlines,
+        }, indent=2))
+        return
+
+    mcap_cr = round(float(quote["market_cap"]) / 1e7, 1) if quote.get("market_cap") else None
+    console.print(
+        f"[bold cyan]{quote.get('symbol')}[/bold cyan] — {quote.get('company_name')}\n"
+        f"  Classification: {quote.get('macro') or '-'} / {quote.get('sector') or '-'} / "
+        f"{quote.get('basic_industry') or quote.get('industry') or '-'}\n"
+        f"  LTP: ₹{_cell(quote.get('ltp'))} ({_cell(quote.get('pct_change'))}%) | "
+        f"MCap: ₹{_cell(mcap_cr)} Cr | PE: {_cell(quote.get('pe'))} (Sector {_cell(quote.get('sector_pe'))}) | "
+        f"Delivery%: {_cell(quote.get('delivery_pct'))}%\n"
+        f"  Balance Sheet (as of {ratios.get('as_of') or '-'}): "
+        f"D/E={_cell(ratios.get('debt_to_equity'))} | ICR={_cell(ratios.get('interest_coverage'))}"
+    )
+    if quarters:
+        qt = Table(title=f"{sym} Recent Quarterly Filings (Rs Crore)")
+        for col, justify in (("quarter", "left"), ("kind", "left"), ("income_cr", "right"),
+                             ("pbt_cr", "right"), ("profit_cr", "right"), ("eps", "right")):
+            qt.add_column(col, justify=justify)
+        for q in quarters:
+            qt.add_row(q["label"], q["kind"] or "-", _cell(q["income_cr"]),
+                       _cell(q["pbt_cr"]), _cell(q["profit_cr"]), _cell(q["eps"]))
+        console.print(qt)
+    if news_sum.alert:
+        console.print(f"[yellow]News Catalyst Alert:[/yellow] {news_sum.alert}")
+
+
 # --------------------------------------------------------------- option chain
 #: Where the forward-collected chain panel lives, relative to the repo root, so
 #: a cron job, an interactive shell and the dashboard all mean the same file.
@@ -2416,6 +2596,8 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
 @click.option("--top-fo", type=int, default=40, show_default=True,
               help="scan NIFTY + top N liquid NSE F&O stocks when --symbols omitted (0 uses static 16)")
 @click.option("--no-delivery", is_flag=True, help="skip prior-session NSE delivery % lookup")
+@click.option("--no-sector", is_flag=True, help="skip sector relative strength lookup")
+@click.option("--no-news", is_flag=True, help="skip Google News RSS catalyst check")
 @click.option("--cached", is_flag=True, help="reuse cached 5m/1d bars instead of live fetch")
 @click.option("--weak", is_flag=True,
               help="relaxed liquidity/spread thresholds for monthly stock options + liquid 0.45-0.70 delta strike picker (default: strict strong mode)")
@@ -2433,7 +2615,7 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
                  min_top_lots, max_cost_pct, max_delivery, losing_time_stop, max_chase,
                  stop_mode, min_dte_index, min_rv20, max_idx_rv20, engine,
                  confirm_close, risk_pct, max_prem_pct, capital,
-                 chain_source, top_fo, no_delivery, cached, weak,
+                 chain_source, top_fo, no_delivery, no_sector, no_news, cached, weak,
                  approved_only, as_json, log_to, no_log) -> None:
     """Scan live NSE F&O stocks and NIFTY for option-buying setups."""
     import json as _json
@@ -2463,6 +2645,8 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
         "risk_per_trade": risk_pct,
         "max_premium_pct": max_prem_pct,
         "include_delivery": not no_delivery,
+        "include_sector_rs": (not cached) and (not no_sector),
+        "include_news": (not cached) and (not no_news),
     }
     if weak:
         ctx = click.get_current_context(silent=True)
@@ -3031,11 +3215,18 @@ def _print_option_execution_plans(
         flow_txt = f" | flow={r.wall_flow}" if getattr(r, "wall_flow", None) else ""
         coa_txt = f" | COA={r.coa_regime}" if getattr(r, "coa_regime", None) else ""
         pcr_txt = f" (OI PCR={r.oi_pcr:.2f})" if getattr(r, "oi_pcr", None) is not None else ""
+        sec_lbl = ""
+        if getattr(r, "sector", None) and getattr(r, "sector_status", None):
+            rs1w = getattr(r, "sector_rs_1w", None)
+            rs_part = f", {rs1w:+.1f}% vs Nifty 1W" if rs1w is not None else ""
+            sec_lbl = f" | Sector: {r.sector} ({r.sector_status}{rs_part})"
         console.print(
-            f"  • {tier_txt}[bold]{r.symbol} {r.action}[/bold]: {c_lbl} (LTP ₹{_cell(r.option_ltp)}, Δ={_cell(r.delta)}, IV/RV={_cell(r.iv_rv_ratio)})\n"
+            f"  • {tier_txt}[bold]{r.symbol} {r.action}[/bold]: {c_lbl} (LTP ₹{_cell(r.option_ltp)}, Δ={_cell(r.delta)}, IV/RV={_cell(r.iv_rv_ratio)}){sec_lbl}\n"
             f"    ENTRY: BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} ({zone_lbl} {opt_zone}, spot {spot_zone}, {r.opt_fill_status or 'unknown'}){lots_txt}\n"
             f"    EXIT:  SL spot={_cell(r.underlying_stop)} OR opt=₹{_cell(sl_px)} | TGT opt=₹{_cell(tp_px)} or 15:25 IST{flow_txt}{coa_txt}{pcr_txt}"
         )
+        if getattr(r, "news_alert", None):
+            console.print(f"    [yellow]NEWS GUARD: {r.news_alert}[/yellow]")
 
 
 def _print_delivery_execution_plans(
@@ -3051,11 +3242,15 @@ def _print_delivery_execution_plans(
         rs_txt = f"RS {r.rs_pct:.0f}%" if r.rs_pct is not None else "RS -"
         exit_rule = "10d low trail / " if r.setup == "DONCHIAN_20" else ""
         qty_txt = f"Qty={r.recommended_shares} sh (₹{r.slot_notional_inr:,.0f}, est RT ₹{r.est_rt_cost_inr:,.0f})"
+        sec_st = getattr(r, "sector_status", None)
+        sec_rs = f" [{sec_st}]" if sec_st else ""
         console.print(
-            f"  • [{pick_lbl}] [bold]{r.symbol}[/bold] ({r.setup}, {r.sector}, {rs_txt})\n"
+            f"  • [{pick_lbl}] [bold]{r.symbol}[/bold] ({r.setup}, {r.sector}{sec_rs}, {rs_txt})\n"
             f"    ENTRY: Next 09:15 Open <= ₹{r.entry_max_open:,.2f} (ref close ₹{r.close:,.2f}, cancel if gap > +1.5%) | {qty_txt}\n"
             f"    EXIT:  SL ₹{r.stop_price:,.2f} (-{r.stop_pct:.1f}%) | TGT ₹{r.target_price:,.2f} (+{r.target_pct:.1f}%, 2.5R) | {exit_rule}Max Hold {r.max_hold_days}d"
         )
+        if getattr(r, "news_alert", None):
+            console.print(f"    [yellow]NEWS GUARD: {r.news_alert}[/yellow]")
         ov = (overlay_map or {}).get(r.symbol)
         if ov and ov.fo_eligible and ov.option_ltp is not None:
             k_lbl = int(ov.strike) if (ov.strike is not None and float(ov.strike).is_integer()) else ov.strike
@@ -3148,6 +3343,8 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
             quote_feed=quote_feed,
             include_swing_options=not no_swing_options,
             use_cache=cached,
+            include_sector_rs=not cached,
+            include_news=not cached,
         )
 
     if not no_log and report.options_all_weak:
@@ -3201,6 +3398,16 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
                 bias_s,
             ])
         _print_fitted("1. Index Chain Positioning (NSE Indices)", idx_cols, idx_rows, hint="pass --json")
+
+    if getattr(report, "sector_rs", None):
+        leaders = [f"{r['sector']} ({r['rs_vs_nifty_1w']:+.1f}%)" for r in report.sector_rs if r.get("status") == "LEADING" and r.get("rs_vs_nifty_1w") is not None][:4]
+        laggards = [f"{r['sector']} ({r['rs_vs_nifty_1w']:+.1f}%)" for r in reversed(report.sector_rs) if r.get("status") == "LAGGING" and r.get("rs_vs_nifty_1w") is not None][:4]
+        if leaders or laggards:
+            console.print(
+                f"   [dim]Sector RS (1W vs NIFTY):[/dim] "
+                f"[green]Leading:[/green] {', '.join(leaders) or '-'} | "
+                f"[red]Lagging:[/red] {', '.join(laggards) or '-'}"
+            )
 
     def _short_flow(wf: Optional[str]) -> str:
         return {
@@ -3369,6 +3576,8 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
             with_btst=False,
             include_swing_options=not no_swing_options,
             use_cache=cached,
+            include_sector_rs=not cached,
+            include_news=not cached,
         )
 
     if not no_log and report.options_all_weak:
@@ -3482,6 +3691,354 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
             title="Delivery Swing Execution Plan (Approved):",
             overlay_map=overlay_map,
         )
+
+
+# --------------------------------------------------------------- paper (OpenAlgo)
+def _openalgo_client(host: Optional[str], api_key: Optional[str],
+                     strategy: Optional[str], env_file: Optional[Path]):
+    from .execution.openalgo import OpenAlgoClient, load_openalgo_config
+
+    cfg = load_openalgo_config(host=host, api_key=api_key, strategy=strategy, env_file=env_file)
+    return OpenAlgoClient(cfg)
+
+
+@cli.group("paper")
+def paper_cmd() -> None:
+    """Paper trading via local OpenAlgo (marketcalls/openalgo) Analyzer Mode.
+
+    Communicates over HTTP with your local OpenAlgo server (default
+    ``http://127.0.0.1:5000/api/v1``) and verifies ``analyze_mode == true``
+    before routing any order or square-off.
+
+    Configure via ``OPENALGO_API_KEY`` / ``OPENALGO_HOST`` env vars or in
+    ``data/cache/openalgo.env``.
+    """
+
+
+@paper_cmd.command("status")
+@click.option("--host", default=None, help="OpenAlgo server URL (default http://127.0.0.1:5000)")
+@click.option("--api-key", default=None, help="OpenAlgo app API key")
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def paper_status(host, api_key, env_file, as_json) -> None:
+    """Check OpenAlgo Analyzer Mode, paper funds, open positions and orders."""
+    import json as _json
+
+    client = _openalgo_client(host, api_key, None, env_file)
+    st = client.analyzer_status()
+    funds = client.funds()
+    ob = client.orderbook()
+    pos = client.positionbook()
+    is_on = bool(st.get("analyze_mode")) or str(st.get("mode") or "").lower() == "analyze"
+
+    if as_json:
+        click.echo(_json.dumps({
+            "host": client.config.host,
+            "analyzer": st,
+            "analyze_mode": is_on,
+            "funds": funds,
+            "positions": pos,
+            "orderbook": ob,
+        }, indent=2, default=str))
+        return
+
+    badge = "[bold green]ON (SANDBOX)[/bold green]" if is_on else "[bold red]OFF (LIVE MODE!)[/bold red]"
+    console.print(f"[bold]OpenAlgo Status[/bold] ({client.config.host}) | Analyzer Mode: {badge}")
+    if funds:
+        cash = funds.get("availablecash") or funds.get("cash") or funds.get("net") or "-"
+        m_used = funds.get("utilizeddebits") or funds.get("m2mrealized") or "-"
+        console.print(f"  Funds: available={cash} | utilized/m2m={m_used}")
+    orders = ob.get("orders") or []
+    console.print(f"  Orders today: {len(orders)} | Positions: {len(pos)}")
+    if not is_on:
+        console.print("[yellow]Tip: run `tvlab paper enable` before sending paper orders.[/yellow]")
+
+
+@paper_cmd.command("enable")
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@_catch_data_error
+def paper_enable(host, api_key, env_file) -> None:
+    """Turn ON OpenAlgo Analyzer Mode (sandbox.db) and verify it is active."""
+    client = _openalgo_client(host, api_key, None, env_file)
+    st = client.ensure_analyzer_mode(auto_enable=True)
+    console.print(f"[bold green]OpenAlgo Analyzer Mode enabled[/bold green]: {st}")
+
+
+@paper_cmd.command("scan-trade")
+@click.option("--symbols", default=None, help="comma-separated symbols (default: live NIFTY + top F&O)")
+@click.option("--top-fo", type=int, default=40, show_default=True)
+@click.option("--tier", type=click.Choice(["strong", "weak", "both"]), default="weak", show_default=True,
+              help="which option approval tier to convert into paper orders")
+@click.option("--with-delivery", is_flag=True, help="also include approved Top-500 delivery picks")
+@click.option("--product", type=click.Choice(["MIS", "NRML"]), default="MIS", show_default=True,
+              help="NFO option product type")
+@click.option("--market-order", is_flag=True, help="use MARKET instead of LIMIT @ opt_entry_limit")
+@click.option("--max-orders", type=int, default=3, show_default=True, help="cap orders per run")
+@click.option("--capital", type=float, default=100_000.0, show_default=True)
+@click.option("--cached", is_flag=True, help="reuse cached OHLCV bars")
+@click.option("--enable-analyzer", is_flag=True,
+              help="automatically turn ON OpenAlgo Analyzer Mode if currently OFF")
+@click.option("--execute", is_flag=True,
+              help="actually POST orders to OpenAlgo Analyzer (omit for dry-run preview)")
+@click.option("--allow-duplicate", is_flag=True,
+              help="submit even if symbol+exchange already has an order/position today")
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--strategy", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order, max_orders,
+                     capital, cached, enable_analyzer, execute, allow_duplicate,
+                     host, api_key, strategy, env_file, as_json) -> None:
+    """Scan live setups and route approved picks to OpenAlgo Analyzer Mode.
+
+    Dry-run by default: prints exact OpenAlgo NFO/NSE payloads. Pass ``--execute``
+    to submit into OpenAlgo's Analyzer sandbox (refuses if Analyzer Mode is OFF
+    unless ``--enable-analyzer`` is also set).
+    """
+    import json as _json
+    from .execution.openalgo import (
+        OpenAlgoError,
+        execute_paper_orders,
+        order_from_delivery_candidate,
+        order_from_option_candidate,
+    )
+    from .screener.options_scan import OptionFilterConfig, scan_live_options
+
+    cfg_intra = _cfg("indian_equities", "intraday", None, ())
+    syms = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    http = _chain_client()
+    strat_name = strategy or "tvlab"
+    pricetype = "MARKET" if market_order else "LIMIT"
+
+    orders = []
+    skipped: List[str] = []
+
+    def _collect_opt(cands, lbl: str) -> None:
+        for c in cands:
+            if not c.approved:
+                continue
+            try:
+                orders.append(order_from_option_candidate(
+                    c, strategy=strat_name, product=product, pricetype=pricetype, tier=lbl,
+                ))
+            except OpenAlgoError as exc:
+                skipped.append(str(exc))
+
+    with console.status("scanning live setups for OpenAlgo paper routing..."):
+        if with_delivery:
+            from .screener.global_scan import run_global_scan
+
+            cfg_deliv = _cfg("indian_equities", "position", None, ())
+            rep = run_global_scan(
+                cfg_intra, cfg_deliv,
+                http=http, top_fo=top_fo, option_symbols=syms, capital=capital,
+                use_cache=cached, include_sector_rs=not cached, include_news=not cached,
+                include_swing_options=False,
+            )
+            if tier in ("strong", "both"):
+                _collect_opt(rep.options_strong_approved, "STRONG")
+            if tier in ("weak", "both"):
+                _collect_opt(rep.options_weak_approved, "WEAK")
+            for dc in rep.delivery_selected:
+                try:
+                    orders.append(order_from_delivery_candidate(
+                        dc, strategy=strat_name, product="CNC", pricetype=pricetype,
+                    ))
+                except OpenAlgoError as exc:
+                    skipped.append(str(exc))
+        else:
+            if tier in ("strong", "both"):
+                strong_c, _ = scan_live_options(
+                    cfg_intra, syms, http=http,
+                    rules=OptionFilterConfig(capital=capital, include_sector_rs=not cached, include_news=not cached),
+                    use_cache=cached, signal_engine="both", top_fo=0 if cached else top_fo,
+                )
+                _collect_opt(strong_c, "STRONG")
+            if tier in ("weak", "both"):
+                weak_c, _ = scan_live_options(
+                    cfg_intra, syms, http=http,
+                    rules=OptionFilterConfig.weak(capital=capital, include_sector_rs=not cached, include_news=not cached),
+                    use_cache=cached or (tier == "both"), signal_engine="both",
+                    top_fo=0 if cached else top_fo,
+                )
+                seen_syms = {o.symbol for o in orders}
+                _collect_opt(
+                    [c for c in weak_c if c.approved and c.symbol not in seen_syms],
+                    "WEAK",
+                )
+
+    orders = orders[:max(1, int(max_orders))]
+    if not orders:
+        if as_json:
+            click.echo(_json.dumps({"orders": [], "skipped": skipped}))
+        else:
+            console.print("[yellow]No approved setups to route right now.[/yellow]")
+            if skipped:
+                console.print(f"[dim]Skipped: {skipped}[/dim]")
+        return
+
+    if execute:
+        client = _openalgo_client(host, api_key, strat_name, env_file)
+        results = execute_paper_orders(
+            client, orders, dry_run=False,
+            skip_duplicates=not allow_duplicate,
+            auto_enable_analyzer=enable_analyzer,
+        )
+    else:
+        results = [
+            {**o.summary_dict(), "execution_status": "DRY_RUN", "orderid": None}
+            for o in orders
+        ]
+
+    if as_json:
+        click.echo(_json.dumps({"orders": results, "skipped": skipped}, indent=2, default=str))
+        return
+
+    mode_lbl = "EXECUTED (Analyzer Mode)" if execute else "DRY-RUN PREVIEW (pass --execute to send)"
+    t = Table(title=f"OpenAlgo Paper Orders — {mode_lbl}")
+    for col, justify in (("symbol", "left"), ("exch", "center"), ("action", "center"),
+                         ("qty", "right"), ("type", "center"), ("price", "right"),
+                         ("prod", "center"), ("sl/tgt", "right"), ("status", "left")):
+        t.add_column(col, justify=justify)
+    for r in results:
+        st_txt = str(r["execution_status"])
+        if r.get("orderid"):
+            st_txt = f"{st_txt} (#{r['orderid']})"
+        t.add_row(
+            str(r["symbol"]), str(r["exchange"]), str(r["action"]),
+            str(r["quantity"]), str(r["pricetype"]), _cell(r.get("price")),
+            str(r["product"]), f"{_cell(r.get('option_stop'))}/{_cell(r.get('option_target'))}",
+            st_txt,
+        )
+    console.print(t)
+    if skipped:
+        console.print(f"[dim]Skipped ({len(skipped)}): {skipped}[/dim]")
+
+
+@paper_cmd.command("order")
+@click.option("--symbol", required=True, help="OpenAlgo symbol (e.g. M&M29DEC263400CE or RELIANCE)")
+@click.option("--exchange", type=click.Choice(["NFO", "NSE", "BSE", "BFO", "MCX"]), default="NFO", show_default=True)
+@click.option("--action", type=click.Choice(["BUY", "SELL"]), default="BUY", show_default=True)
+@click.option("--qty", type=int, required=True, help="total quantity in shares/units (lots * lot_size)")
+@click.option("--pricetype", type=click.Choice(["LIMIT", "MARKET", "SL", "SL-M"]), default="LIMIT", show_default=True)
+@click.option("--price", type=float, default=0.0, show_default=True)
+@click.option("--trigger-price", type=float, default=0.0, show_default=True)
+@click.option("--product", type=click.Choice(["MIS", "NRML", "CNC"]), default="MIS", show_default=True)
+@click.option("--enable-analyzer", is_flag=True)
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--strategy", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@_catch_data_error
+def paper_manual_order(symbol, exchange, action, qty, pricetype, price, trigger_price,
+                       product, enable_analyzer, host, api_key, strategy, env_file) -> None:
+    """Place a single manual paper order in OpenAlgo Analyzer Mode."""
+    from .execution.openalgo import OpenAlgoOrderRequest
+
+    client = _openalgo_client(host, api_key, strategy, env_file)
+    req = OpenAlgoOrderRequest(
+        symbol=symbol.upper().strip(),
+        exchange=exchange,
+        action=action,
+        quantity=qty,
+        pricetype=pricetype,
+        product=product,
+        price=price,
+        trigger_price=trigger_price,
+        strategy=client.config.strategy,
+    )
+    resp = client.place_order(req, auto_enable_analyzer=enable_analyzer)
+    console.print(f"[bold green]Submitted to OpenAlgo Analyzer[/bold green]: {resp}")
+
+
+@paper_cmd.command("positions")
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+@_catch_data_error
+def paper_positions(host, api_key, env_file, as_json) -> None:
+    """Show open/closed paper positions in OpenAlgo Analyzer Mode."""
+    import json as _json
+
+    client = _openalgo_client(host, api_key, None, env_file)
+    pos = client.positionbook()
+    if as_json:
+        click.echo(_json.dumps(pos, indent=2, default=str))
+        return
+    if not pos:
+        console.print("[dim]no paper positions in OpenAlgo positionbook[/dim]")
+        return
+    t = Table(title="OpenAlgo Paper Positions")
+    for col, justify in (("symbol", "left"), ("exch", "center"), ("prod", "center"),
+                         ("qty", "right"), ("avg_px", "right"), ("ltp", "right"), ("pnl", "right")):
+        t.add_column(col, justify=justify)
+    for p in pos:
+        t.add_row(
+            str(p.get("symbol") or "-"),
+            str(p.get("exchange") or "-"),
+            str(p.get("product") or "-"),
+            str(p.get("quantity") or p.get("netqty") or 0),
+            _cell(p.get("average_price") or p.get("netprice")),
+            _cell(p.get("ltp")),
+            _cell(p.get("pnl") or p.get("m2m")),
+        )
+    console.print(t)
+
+
+@paper_cmd.command("orders")
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+@_catch_data_error
+def paper_orders(host, api_key, env_file, as_json) -> None:
+    """Show today's paper orders from OpenAlgo orderbook."""
+    import json as _json
+
+    client = _openalgo_client(host, api_key, None, env_file)
+    ob = client.orderbook()
+    if as_json:
+        click.echo(_json.dumps(ob, indent=2, default=str))
+        return
+    orders = ob.get("orders") or []
+    if not orders:
+        console.print("[dim]no paper orders in OpenAlgo orderbook today[/dim]")
+        return
+    t = Table(title="OpenAlgo Paper Orderbook")
+    for col, justify in (("orderid", "left"), ("symbol", "left"), ("action", "center"),
+                         ("qty", "right"), ("price", "right"), ("status", "left"), ("time", "left")):
+        t.add_column(col, justify=justify)
+    for o in orders:
+        t.add_row(
+            str(o.get("orderid") or "-"),
+            str(o.get("symbol") or "-"),
+            str(o.get("action") or "-"),
+            str(o.get("quantity") or 0),
+            _cell(o.get("price")),
+            str(o.get("order_status") or "-"),
+            str(o.get("timestamp") or "-"),
+        )
+    console.print(t)
+
+
+@paper_cmd.command("close-all")
+@click.option("--strategy", default=None)
+@click.option("--enable-analyzer", is_flag=True)
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@_catch_data_error
+def paper_close_all(strategy, enable_analyzer, host, api_key, env_file) -> None:
+    """Square off all open paper positions for ``--strategy`` in OpenAlgo Analyzer Mode."""
+    client = _openalgo_client(host, api_key, strategy, env_file)
+    resp = client.close_position(strategy=strategy, auto_enable_analyzer=enable_analyzer)
+    console.print(f"[bold green]Closed paper positions[/bold green]: {resp}")
 
 
 def main() -> None:

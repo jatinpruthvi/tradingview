@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -399,6 +399,8 @@ def fetch_fundamentals(
     max_symbols: int = 200,
     extra_fields: Sequence[str] = (),
     tvscreener_module: Optional[Any] = None,
+    nse_fallback: bool = False,
+    nse_source: Optional[Any] = None,
 ) -> Dict[str, FundamentalSnapshot]:
     """Pull fundamentals for ``symbols`` (or the whole market if None).
 
@@ -406,8 +408,13 @@ def fetch_fundamentals(
     not return are absent from the mapping, which the caller must report rather
     than treat as a pass.
 
+    When ``nse_fallback=True`` on ``indian_equities``, gaps left by TradingView
+    (or full ``tvscreener`` failures when ``symbols`` are supplied) are filled
+    from NSE's public ``getSymbolData``, ``getIntegratedFilingData`` and
+    ``results-comparision`` endpoints.
+
     Raises :class:`DataError` if ``tvscreener`` is missing, the market has no
-    fundamentals, or the request fails. Never returns an empty dict for a failure.
+    fundamentals, or the request fails (unless ``nse_fallback=True`` recovers).
     """
     if market not in FUNDAMENTAL_MARKETS:
         raise DataError(
@@ -421,6 +428,8 @@ def fetch_fundamentals(
         try:
             import tvscreener as tvs  # noqa: PLC0415
         except ImportError as exc:
+            if nse_fallback and market == "indian_equities" and symbols:
+                return enrich_fundamentals_with_nse({}, symbols, nse_source=nse_source)
             raise DataError(
                 "pip install tvscreener   # required for fundamentals"
             ) from exc
@@ -507,25 +516,37 @@ def fetch_fundamentals(
         [names[i:i + TV_BATCH_SIZE] for i in range(0, len(names), TV_BATCH_SIZE)]
         if names else [None]
     )
-    frames = []
-    for batch in batches:
-        page = _request(batch)
-        if page is not None and len(page):
-            frames.append(page)
-        else:
-            log.debug("fundamentals: a batch of %s returned no rows",
-                      len(batch) if batch else "all names")
+    try:
+        frames = []
+        for batch in batches:
+            page = _request(batch)
+            if page is not None and len(page):
+                frames.append(page)
+            else:
+                log.debug("fundamentals: a batch of %s returned no rows",
+                          len(batch) if batch else "all names")
 
-    if not frames:
-        raise DataError("fundamentals request returned 0 rows")
+        if not frames:
+            raise DataError("fundamentals request returned 0 rows")
 
-    # A column that is entirely NA on one page contributes nothing from that page but
-    # still triggers pandas' "all-NA entries" dtype warning on concat; dropping those
-    # per page keeps the merge quiet without discarding any value.
-    pages = [f.dropna(axis=1, how="all") for f in frames]
-    df = pages[0] if len(pages) == 1 else pd.concat(pages, ignore_index=True)
-    return build_snapshots(df, resolved, symbols=symbols, max_symbols=max_symbols,
-                           unresolved=unresolved)
+        # A column that is entirely NA on one page contributes nothing from that page but
+        # still triggers pandas' "all-NA entries" dtype warning on concat; dropping those
+        # per page keeps the merge quiet without discarding any value.
+        pages = [f.dropna(axis=1, how="all") for f in frames]
+        df = pages[0] if len(pages) == 1 else pd.concat(pages, ignore_index=True)
+        snaps = build_snapshots(df, resolved, symbols=symbols, max_symbols=max_symbols,
+                                unresolved=unresolved)
+    except DataError:
+        if nse_fallback and market == "indian_equities" and symbols:
+            log.warning("tvscreener failed; falling back to direct NSE filings/quotes")
+            return enrich_fundamentals_with_nse({}, symbols, nse_source=nse_source)
+        raise
+
+    if nse_fallback and market == "indian_equities":
+        return enrich_fundamentals_with_nse(
+            snaps, symbols or list(snaps.keys()), nse_source=nse_source,
+        )
+    return snaps
 
 
 def build_snapshots(
@@ -637,3 +658,134 @@ def coverage(snaps: Iterable[FundamentalSnapshot]) -> Dict[str, Any]:
         "partial": len(snaps) - complete,
         "missing_fields": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
     }
+
+
+def _yoy_from_quarters(quarters: List[Dict[str, Any]], key: str) -> Optional[float]:
+    """Compute decimal YoY growth (e.g. 0.15 = +15%) comparing latest vs 4 quarters prior."""
+    if len(quarters) < 5:
+        return None
+    cur = quarters[-1].get(key)
+    prev = quarters[-5].get(key)
+    if cur is None or prev is None or abs(float(prev)) < 1e-9:
+        return None
+    return round((float(cur) - float(prev)) / abs(float(prev)), 4)
+
+
+def enrich_fundamentals_with_nse(
+    snaps: Dict[str, FundamentalSnapshot],
+    symbols: Optional[Sequence[str]] = None,
+    *,
+    nse_source: Optional[Any] = None,
+    only_missing_fields: bool = True,
+) -> Dict[str, FundamentalSnapshot]:
+    """Backfill/augment ``FundamentalSnapshot`` records using direct NSE endpoints.
+
+    Adapted from ``heysanjeevv/market-lab`` (MIT): queries ``getSymbolData``
+    (industry, PE, sector PE, market cap, delivery %), ``getIntegratedFilingData``
+    (8-quarter income/PAT/EPS YoY), and ``results-comparision`` (Debt/Equity and
+    Interest Coverage Ratio) for symbols absent from ``tvscreener`` or missing
+    fundamental fields.
+    """
+    from .nse import NseSource  # noqa: PLC0415
+
+    src = nse_source or NseSource()
+    out = dict(snaps)
+    target_syms = list(symbols) if symbols is not None else list(out.keys())
+    fill_keys = (
+        "sector", "industry", "pe_ttm", "market_cap",
+        "debt_to_equity", "revenue_growth_yoy", "eps_growth_yoy",
+    )
+
+    for raw_sym in target_syms:
+        snap = out.get(raw_sym)
+        if only_missing_fields and snap is not None and all(
+            getattr(snap, k) is not None for k in fill_keys
+        ):
+            continue
+
+        clean = str(raw_sym).replace(".NS", "").upper().strip()
+        if ":" in clean:
+            clean = clean.split(":")[-1]
+
+        q_data: Dict[str, Any] = {}
+        try:
+            q_data = src.symbol_quote(clean)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("NSE symbol_quote failed for %s (%s)", clean, exc)
+
+        filings: List[Dict[str, Any]] = []
+        need_filings = (
+            snap is None
+            or snap.revenue_growth_yoy is None
+            or snap.eps_growth_yoy is None
+            or not only_missing_fields
+        )
+        if need_filings:
+            try:
+                filings = src.quarterly_filings(clean, limit=8)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("NSE quarterly_filings failed for %s (%s)", clean, exc)
+
+        ratios: Dict[str, Any] = {}
+        need_ratios = snap is None or snap.debt_to_equity is None or not only_missing_fields
+        if need_ratios:
+            try:
+                ratios = src.balance_sheet_ratios(clean)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("NSE balance_sheet_ratios failed for %s (%s)", clean, exc)
+
+        if not q_data and not filings and not ratios:
+            continue
+
+        if snap is None:
+            snap = FundamentalSnapshot(
+                symbol=raw_sym,
+                currency="INR",
+                exchange="NSE",
+                as_of=pd.Timestamp.now(tz="UTC").isoformat(),
+            )
+
+        updates: Dict[str, Any] = {}
+        if snap.name is None and q_data.get("company_name"):
+            updates["name"] = q_data["company_name"]
+        if snap.sector is None and q_data.get("sector"):
+            updates["sector"] = q_data["sector"]
+        if snap.industry is None and (q_data.get("industry") or q_data.get("basic_industry")):
+            updates["industry"] = q_data.get("industry") or q_data.get("basic_industry")
+        if snap.last is None and q_data.get("ltp") is not None:
+            updates["last"] = q_data["ltp"]
+        if snap.pe_ttm is None and q_data.get("pe") is not None:
+            updates["pe_ttm"] = q_data["pe"]
+        if snap.market_cap is None and q_data.get("market_cap") is not None:
+            updates["market_cap"] = q_data["market_cap"]
+        if snap.debt_to_equity is None and ratios.get("debt_to_equity") is not None:
+            updates["debt_to_equity"] = ratios["debt_to_equity"]
+
+        rev_yoy = _yoy_from_quarters(filings, "income_cr")
+        eps_yoy = _yoy_from_quarters(filings, "eps")
+        if snap.revenue_growth_yoy is None and rev_yoy is not None:
+            updates["revenue_growth_yoy"] = rev_yoy
+        if snap.eps_growth_yoy is None and eps_yoy is not None:
+            updates["eps_growth_yoy"] = eps_yoy
+
+        extra = dict(snap.extra)
+        if q_data.get("basic_industry"):
+            extra["nse_basic_industry"] = q_data["basic_industry"]
+        if q_data.get("sector_pe") is not None:
+            extra["nse_sector_pe"] = q_data["sector_pe"]
+        if q_data.get("delivery_pct") is not None:
+            extra["nse_delivery_pct"] = q_data["delivery_pct"]
+        if ratios.get("interest_coverage") is not None:
+            extra["nse_icr"] = ratios["interest_coverage"]
+        if filings:
+            extra["nse_last_quarter_label"] = filings[-1].get("label")
+            extra["nse_last_quarter_profit_cr"] = filings[-1].get("profit_cr")
+        updates["extra"] = extra
+
+        if snap.missing:
+            filled = set(updates.keys()) - {"extra"}
+            updates["missing"] = tuple(m for m in snap.missing if m not in filled)
+
+        out[raw_sym] = replace(snap, **updates)
+
+    return out

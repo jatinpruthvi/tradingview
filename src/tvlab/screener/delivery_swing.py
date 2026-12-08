@@ -30,10 +30,10 @@ from __future__ import annotations
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -64,6 +64,7 @@ class DeliveryWatchlistConfig:
     require_any_growth: bool = True      # skip stocks with BOTH EPS & Revenue YoY <= 0
     earnings_blackout_days: int = 7      # exclude if earnings within 7 days ahead
     watchlist_ttl_days: int = 7
+    nse_fallback: bool = True            # fill TradingView gaps via direct NSE filings/quotes
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,9 @@ class DeliverySwingCandidate:
     mcap_cr: Optional[float] = None
     roe_pct: Optional[float] = None
     days_to_earnings: Optional[int] = None
+    sector_rs_1m: Optional[float] = None
+    sector_status: Optional[str] = None
+    news_alert: Optional[str] = None
     recommended_shares: int = 0
     slot_notional_inr: float = 0.0
     est_rt_cost_inr: float = 0.0
@@ -230,8 +234,16 @@ def refresh_weekly_watchlist(
         syms.append(sym)
     syms.sort()
 
-    fetch_fn = fundamentals_fetcher or fetch_fundamentals
-    snaps = fetch_fn(syms, market="indian_equities", max_symbols=max(600, len(syms) + 50))
+    if fundamentals_fetcher is not None:
+        snaps = fundamentals_fetcher(syms, market="indian_equities", max_symbols=max(600, len(syms) + 50))
+    else:
+        snaps = fetch_fundamentals(
+            syms,
+            market="indian_equities",
+            max_symbols=max(600, len(syms) + 50),
+            nse_fallback=cfg.nse_fallback,
+            nse_source=src,
+        )
 
     evaluated: List[Dict[str, Any]] = []
     veto_summary: Dict[str, int] = {}
@@ -366,6 +378,10 @@ def scan_delivery_swing(
     now_ist: Optional[datetime] = None,
     include_live_bar: bool = False,
     max_workers: int = 10,
+    include_sector_rs: bool = False,
+    include_news: bool = False,
+    sector_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    news_http: Optional[Any] = None,
 ) -> Tuple[List[DeliverySwingCandidate], Dict[str, Any]]:
     """Run the validated Top-500 1W-1M daily delivery COMBO scanner.
 
@@ -577,6 +593,56 @@ def scan_delivery_swing(
         max_slots=scfg.max_slots,
         max_per_sector=scfg.max_per_sector,
     )
+
+    # Optional advisory enrichment: sector relative strength + Google News RSS catalyst check
+    sec_table: List[Mapping[str, Any]] = list(sector_rows or [])
+    if not sec_table and include_sector_rs:
+        try:
+            from .sector import compute_sector_rs  # noqa: PLC0415
+
+            sec_table = compute_sector_rs(st, nse_source=nse_source, use_cache=use_cache)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("delivery sector RS unavailable (%s)", exc)
+
+    if sec_table or include_news:
+        by_sec: Dict[str, Mapping[str, Any]] = {
+            str(r["sector"]): r for r in sec_table if r.get("sector")
+        }
+        enriched: List[DeliverySwingCandidate] = []
+        news_seen: Dict[str, Optional[str]] = {}
+        for c in ranked:
+            upd: Dict[str, Any] = {}
+            if by_sec and c.approved:
+                try:
+                    from .sector import classify_trading_sector, sector_index_for  # noqa: PLC0415
+
+                    canon = classify_trading_sector(c.symbol, tv_sector=c.sector)
+                    info = by_sec.get(canon)
+                    if info is None:
+                        idx_nm = sector_index_for(canon)
+                        if idx_nm:
+                            info = next((r for r in sec_table if r.get("index") == idx_nm), None)
+                    if info is not None:
+                        upd["sector_status"] = info.get("status")
+                        upd["sector_rs_1m"] = info.get("rs_vs_nifty_1m")
+                except Exception:  # noqa: BLE001
+                    pass
+            if include_news and c.portfolio_selected:
+                if c.symbol not in news_seen:
+                    alert = None
+                    try:
+                        from ..data.news import fetch_stock_news, summarize_news_catalysts  # noqa: PLC0415
+
+                        hl = fetch_stock_news(c.symbol, days=7, limit=5, http=news_http)
+                        alert = summarize_news_catalysts(hl).alert
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("%s delivery news fetch failed (%s)", c.symbol, exc)
+                    news_seen[c.symbol] = alert
+                if news_seen[c.symbol]:
+                    upd["news_alert"] = news_seen[c.symbol]
+            enriched.append(replace(c, **upd) if upd else c)
+        ranked = enriched
+
     return ranked, {
         "watchlist": wl_info,
         "universe_loaded": len(frames),
