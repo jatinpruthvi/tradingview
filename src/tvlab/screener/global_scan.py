@@ -38,8 +38,14 @@ from .delivery_swing import (
     DeliveryWatchlistConfig,
     scan_delivery_swing,
 )
+from .high_scan import (
+    HighFilterConfig,
+    HighScanCandidate,
+    scan_high_momentum,
+)
 from .options_scan import (
     DEFAULT_INDEX_SCAN_SYMBOLS,
+    INDEX_YF_MAP,
     OptionFilterConfig,
     OptionScanCandidate,
     _derive_wall_flow,
@@ -110,6 +116,9 @@ class GlobalScanReport:
     options_short_covering: List[OptionScanCandidate] = field(default_factory=list)
     options_near_misses: List[OptionScanCandidate] = field(default_factory=list)
     options_all_weak: List[OptionScanCandidate] = field(default_factory=list)
+    high_approved: List[HighScanCandidate] = field(default_factory=list)
+    high_near_misses: List[HighScanCandidate] = field(default_factory=list)
+    high_all: List[HighScanCandidate] = field(default_factory=list)
     delivery_selected: List[DeliverySwingCandidate] = field(default_factory=list)
     delivery_approved: List[DeliverySwingCandidate] = field(default_factory=list)
     delivery_vetoed: List[DeliverySwingCandidate] = field(default_factory=list)
@@ -127,9 +136,12 @@ class GlobalScanReport:
             "options": {
                 "strong_approved": [c.to_dict() for c in self.options_strong_approved],
                 "weak_approved": [c.to_dict() for c in self.options_weak_approved],
+                "high_approved": [c.to_dict() for c in self.high_approved],
                 "short_covering": [c.to_dict() for c in self.options_short_covering],
                 "near_misses": [c.to_dict() for c in self.options_near_misses],
+                "high_near_misses": [c.to_dict() for c in self.high_near_misses],
                 "total_evaluated": len(self.options_all_weak),
+                "high_total_evaluated": len(self.high_all),
             },
             "delivery": {
                 "meta": self.delivery_meta,
@@ -346,9 +358,10 @@ def run_global_scan(
     *,
     store: Optional[DataStore] = None,
     http: Optional[ChainHttp] = None,
-    top_fo: int = 40,
+    top_fo: int = 100,
     delivery_symbols: Optional[Sequence[str]] = None,
     option_symbols: Optional[Sequence[str]] = None,
+    high_symbols: Optional[Sequence[str]] = None,
     capital: float = 100_000.0,
     max_slots: int = 8,
     max_per_sector: int = 2,
@@ -365,6 +378,7 @@ def run_global_scan(
     index_symbols: Optional[Sequence[str]] = None,
     include_sector_rs: bool = False,
     include_news: bool = False,
+    include_high: bool = True,
 ) -> GlobalScanReport:
     """Execute all live tvlab scanners once and return a unified :class:`GlobalScanReport`."""
     now = now_ist or datetime.now(IST)
@@ -470,6 +484,42 @@ def run_global_scan(
         if (not r.approved) and r.option_ltp is not None and len(r.vetoes) <= 3
     ]
 
+    # 2b. High-Convexity Option Breakout Scan (-high: RS >= 90% + CALL_SHORT_COVERING)
+    high_all: List[HighScanCandidate] = []
+    high_approved: List[HighScanCandidate] = []
+    high_near_misses: List[HighScanCandidate] = []
+    if include_high:
+        try:
+            eff_high_syms = high_symbols
+            if eff_high_syms is None and option_symbols and (nse_source is None and not hasattr(st, "source")):
+                eff_high_syms = [s for s in opt_syms if s not in INDEX_YF_MAP] if opt_syms else None
+            high_all, err_h = scan_high_momentum(
+                cfg_intraday,
+                eff_high_syms,
+                store=st,
+                http=cached_http,
+                rules=HighFilterConfig(
+                    top_fo=top_fo,
+                    capital=capital,
+                    include_sector_rs=include_sector_rs,
+                    include_news=include_news,
+                ),
+                today=today,
+                now_ist=now,
+                use_cache=use_cache,
+                nse_source=nse_source,
+                sector_context=sector_ctx or None,
+            )
+            high_approved = [r for r in high_all if r.approved]
+            high_near_misses = [
+                r for r in high_all
+                if (not r.approved) and r.option_ltp is not None and len(r.vetoes) <= 2
+            ]
+            for k, v in err_h.items():
+                errors[f"high:{k}"] = v
+        except Exception as exc:  # noqa: BLE001
+            errors["high"] = f"{type(exc).__name__}: {exc}"
+
     # 3. Top-500 1W-1M Delivery Swing COMBO Scan
     deliv_selected: List[DeliverySwingCandidate] = []
     deliv_approved: List[DeliverySwingCandidate] = []
@@ -516,6 +566,9 @@ def run_global_scan(
         options_short_covering=short_covering,
         options_near_misses=near_misses,
         options_all_weak=weak_rows,
+        high_approved=high_approved,
+        high_near_misses=high_near_misses,
+        high_all=high_all,
         delivery_selected=deliv_selected,
         delivery_approved=deliv_approved,
         delivery_vetoed=deliv_vetoed,

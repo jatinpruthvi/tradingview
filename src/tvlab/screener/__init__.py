@@ -1,5 +1,13 @@
 """Universe scanning. One implementation, used by both the CLI and the dashboard."""
 
+from .high_scan import (
+    HighFilterConfig,
+    HighScanCandidate,
+    evaluate_high_candidate,
+    pick_convex_liquid_call,
+    rank_high_candidates,
+    scan_high_momentum,
+)
 from .options_scan import (
     DEFAULT_OPTION_SCAN_SYMBOLS,
     OptionFilterConfig,
@@ -18,4 +26,6 @@ __all__ = [
     "DEFAULT_OPTION_SCAN_SYMBOLS", "OptionFilterConfig", "OptionScanCandidate",
     "evaluate_option_candidate", "pick_option_contract", "rank_option_candidates",
     "scan_live_options",
+    "HighFilterConfig", "HighScanCandidate", "evaluate_high_candidate",
+    "pick_convex_liquid_call", "rank_high_candidates", "scan_high_momentum",
 ]

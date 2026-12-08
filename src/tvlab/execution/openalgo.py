@@ -287,9 +287,18 @@ def order_from_option_candidate(
     sl_px = getattr(cand, "entry_prem_stop", None)
     if sl_px is None:
         sl_px = getattr(cand, "premium_stop", None)
+    if sl_px is None:
+        sl_px = getattr(cand, "prem_stop", None)
     tp_px = getattr(cand, "entry_prem_target", None)
     if tp_px is None:
         tp_px = getattr(cand, "premium_target", None)
+    if tp_px is None:
+        tp_px = getattr(cand, "prem_target1", None)
+
+    spot_sl = getattr(cand, "underlying_stop", None)
+    if spot_sl is None:
+        spot_sl = getattr(cand, "spot_stop", None)
+    setup_lbl = getattr(cand, "setup", None) or getattr(cand, "trigger", None)
 
     return OpenAlgoOrderRequest(
         symbol=nfo_sym,
@@ -301,9 +310,9 @@ def order_from_option_candidate(
         price=round(float(ref_px), 2) if (pt != "MARKET" and ref_px is not None) else 0.0,
         strategy=strategy,
         underlying=str(cand.symbol).upper(),
-        setup=getattr(cand, "setup", None),
+        setup=setup_lbl,
         tier=tier,
-        spot_stop=getattr(cand, "underlying_stop", None),
+        spot_stop=spot_sl,
         option_stop=sl_px,
         option_target=tp_px,
     )

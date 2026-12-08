@@ -1764,11 +1764,14 @@ def _catch_data_error(fn):
         try:
             return fn(*args, **kwargs)
         except DataError as exc:
+            from .execution.openalgo import OpenAlgoError
+
             console.print(f"[red]{exc}[/red]")
-            console.print("[dim]NSE and Yahoo are undocumented public endpoints: they rate-limit, "
-                          "serve an HTML interstitial when they want a browser cookie, and change "
-                          "field names without notice. Retry, run from a residential connection, "
-                          "or fall back to --data-source synthetic.[/dim]")
+            if not isinstance(exc, OpenAlgoError):
+                console.print("[dim]NSE and Yahoo are undocumented public endpoints: they rate-limit, "
+                              "serve an HTML interstitial when they want a browser cookie, and change "
+                              "field names without notice. Retry, run from a residential connection, "
+                              "or fall back to --data-source synthetic.[/dim]")
             sys.exit(1)
 
     return wrapper
@@ -2593,7 +2596,7 @@ def chain_ltp(symbols, min_dte, out, dry_run) -> None:
 @click.option("--chain-source", default="auto", show_default=True,
               type=click.Choice(["auto", "nse", "dhan"]),
               help="option-chain feed source (auto falls back to Dhan if env credentials set)")
-@click.option("--top-fo", type=int, default=40, show_default=True,
+@click.option("--top-fo", type=int, default=100, show_default=True,
               help="scan NIFTY + top N liquid NSE F&O stocks when --symbols omitted (0 uses static 16)")
 @click.option("--no-delivery", is_flag=True, help="skip prior-session NSE delivery % lookup")
 @click.option("--no-sector", is_flag=True, help="skip sector relative strength lookup")
@@ -3229,6 +3232,36 @@ def _print_option_execution_plans(
             console.print(f"    [yellow]NEWS GUARD: {r.news_alert}[/yellow]")
 
 
+def _print_high_execution_plans(
+    items: Sequence[Any],
+    *,
+    title: str = "High-Convexity Option Execution Plan (-high):",
+) -> None:
+    """Print entry limit, -35% SL, +50% TGT1 scale-out, and +90% TGT2 runner for -high picks."""
+    console.print(f"\n[green]{title}[/green]")
+    for r in items:
+        k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+        c_lbl = f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or 'CE'}".strip()
+        lots_txt = f" | Qty={r.recommended_lots} lots" if r.recommended_lots else ""
+        rs_txt = f"RS {r.rs_pct:.0f}%" if r.rs_pct is not None else "RS -"
+        sec_lbl = ""
+        if getattr(r, "sector", None) and getattr(r, "sector_status", None):
+            rs1w = getattr(r, "sector_rs_1w", None)
+            rs_part = f", {rs1w:+.1f}% vs Nifty 1W" if rs1w is not None else ""
+            sec_lbl = f" | Sector: {r.sector} ({r.sector_status}{rs_part})"
+        console.print(
+            f"  • [HIGH] [bold]{r.symbol} {r.action}[/bold] ({r.trigger}, {rs_txt}): {c_lbl} "
+            f"(LTP ₹{_cell(r.option_ltp)}, Bid/Ask ₹{_cell(r.bid)}/₹{_cell(r.ask)}, spr={_cell(r.spread_pct)}%, "
+            f"Vol={r.option_volume:,d}, OI={r.option_oi:,d}, Δ={_cell(r.delta)}, IV/RV={_cell(r.iv_rv_ratio)}){sec_lbl}\n"
+            f"    ENTRY: BUY LIMIT @ ₹{_cell(r.opt_entry_limit)} (Spot ₹{r.spot:,.2f}){lots_txt}\n"
+            f"    EXIT:  SL spot={_cell(r.spot_stop)} OR opt=₹{_cell(r.prem_stop)} (-35%) | "
+            f"TGT1 (+50%)=₹{_cell(r.prem_target1)} | TGT2 (+90%)=₹{_cell(r.prem_target2)} | "
+            f"flow={r.wall_flow or '-'} (OI PCR={_cell(r.oi_pcr)})"
+        )
+        if getattr(r, "news_alert", None):
+            console.print(f"    [yellow]NEWS GUARD: {r.news_alert}[/yellow]")
+
+
 def _print_delivery_execution_plans(
     items: Sequence[Any],
     *,
@@ -3288,8 +3321,8 @@ def _live_btst_feed(creds_file: Path):
 
 
 @cli.command("global")
-@click.option("--top-fo", type=int, default=40, show_default=True,
-              help="NIFTY + top N liquid F&O names for intraday option scan")
+@click.option("--top-fo", type=int, default=100, show_default=True,
+              help="NIFTY + top N liquid F&O names for intraday & high option scans")
 @click.option("--capital", type=float, default=100_000.0, show_default=True,
               help="account capital in INR for lot & delivery slot sizing")
 @click.option("--max-slots", type=int, default=8, show_default=True,
@@ -3354,6 +3387,7 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
     if approved_only:
         payload["options"].pop("short_covering", None)
         payload["options"].pop("near_misses", None)
+        payload["options"].pop("high_near_misses", None)
         payload["btst_watch"] = []
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3470,6 +3504,42 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
         if sc_lbls:
             console.print(f"   [dim]Short-Covering Watch:[/dim] {sc_lbls}")
 
+    # 2b. High-Convexity Breakout Options (-high: RS>=90% + Call Short Covering)
+    if getattr(report, "high_approved", None):
+        h_cols = [
+            ("Tier", "center", 0), ("Symbol", "left", -1), ("Trigger", "left", 1),
+            ("RS%", "right", 0), ("Contract", "left", 0), ("Limit", "right", -1),
+            ("Spread%", "right", 1), ("Vol / OI", "right", 1),
+            ("SL / T1 / T2", "right", 0), ("IV/RV", "right", 2),
+        ]
+        h_rows = []
+        for r in report.high_approved:
+            k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+            h_rows.append([
+                "[bold magenta]HIGH[/bold magenta]",
+                r.symbol, r.trigger, f"{r.rs_pct:.0f}%" if r.rs_pct is not None else "-",
+                f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or 'CE'}".strip(),
+                _cell(r.opt_entry_limit), _cell(r.spread_pct),
+                f"{r.option_volume:,d}/{r.option_oi:,d}",
+                f"{_cell(r.prem_stop)}/{_cell(r.prem_target1)}/{_cell(r.prem_target2)}",
+                _cell(r.iv_rv_ratio),
+            ])
+        _print_fitted(
+            f"2b. High-Convexity Breakout Picks (-high: RS>=90% + CALL_SHORT_COVERING, {len(report.high_approved)} approved)",
+            h_cols, h_rows, hint="pass --json",
+        )
+        _print_high_execution_plans(report.high_approved)
+    else:
+        console.print("[yellow]2b. High-Convexity Breakout (-high): 0 approved picks right now.[/yellow]")
+
+    if not approved_only and getattr(report, "high_near_misses", None):
+        nm_lbls = ", ".join(
+            f"{c.symbol} (RS={c.rs_pct or 0:.0f}%, {c.trigger}, {c.wall_flow or '-'}, vetoes={','.join(c.vetoes[:2])})"
+            for c in report.high_near_misses[:5]
+        )
+        if nm_lbls:
+            console.print(f"   [dim]-high Near Misses:[/dim] {nm_lbls}")
+
     overlay_map = {o.symbol: o for o in report.swing_option_overlays}
 
     # 3. 1W-1M Top-500 Delivery Swing COMBO
@@ -3527,9 +3597,118 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
         _print_fitted("5. BTST +1%..+8% F&O Watch (Futures cost-test only; skip Cash Delivery)", bt_cols, bt_rows, hint="pass --json")
 
 
+@cli.command("high")
+@click.option("--symbols", default=None, help="comma-separated F&O symbols (default: top --top-fo F&O by traded value)")
+@click.option("--top-fo", type=int, default=100, show_default=True,
+              help="top N active NSE F&O stocks to screen for RS >= 90% leaders (0 = all F&O)")
+@click.option("--rs-min", type=float, default=90.0, show_default=True,
+              help="minimum cross-sectional RS percentile across active F&O stocks")
+@click.option("--min-vol", type=int, default=1000, show_default=True,
+              help="minimum option contract traded volume")
+@click.option("--min-oi", type=int, default=150, show_default=True,
+              help="minimum option open interest")
+@click.option("--max-spread", type=float, default=2.0, show_default=True,
+              help="max option bid-ask spread %% of LTP")
+@click.option("--max-iv-rv", type=float, default=1.15, show_default=True,
+              help="max ATM IV / RV20 ratio")
+@click.option("--allow-no-covering", is_flag=True,
+              help="do not require CALL_SHORT_COVERING (include PUT_SUPPORT_BUILD breakouts)")
+@click.option("--capital", type=float, default=100_000.0, show_default=True)
+@click.option("--cached", is_flag=True, help="reuse cached 1d/5m bars")
+@click.option("--approved-only", is_flag=True, help="omit near-misses / vetoed rows")
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
+              help="optional path to write JSON output")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def high_scan_cmd(symbols, top_fo, rs_min, min_vol, min_oi, max_spread, max_iv_rv,
+                  allow_no_covering, capital, cached, approved_only, out_path, as_json) -> None:
+    """High-convexity option breakout scanner (RS>=90% + Call Short Covering, Vol>=1000, Spr<=2%)."""
+    import json as _json
+    from .screener.high_scan import HighFilterConfig, scan_high_momentum
+
+    cfg = _cfg("indian_equities", "intraday", None, ())
+    syms = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    rules = HighFilterConfig(
+        top_fo=top_fo,
+        rs_min_pct=rs_min,
+        min_option_volume=min_vol,
+        min_option_oi=min_oi,
+        max_spread_pct=max_spread,
+        max_iv_rv_ratio=max_iv_rv,
+        require_call_short_covering=not allow_no_covering,
+        capital=capital,
+        include_sector_rs=not cached,
+        include_news=not cached,
+    )
+    http = _chain_client()
+    with console.status("scanning active F&O RS>=90% breakouts & Call Short Covering (-high)..."):
+        rows, errors = scan_high_momentum(
+            cfg, syms, http=http, rules=rules, use_cache=cached,
+        )
+
+    approved = [r for r in rows if r.approved]
+    vetoed = [r for r in rows if not r.approved]
+    payload: Dict[str, Any] = {
+        "approved": [r.to_dict() for r in approved],
+        "errors": errors,
+    }
+    if not approved_only:
+        payload["all"] = [r.to_dict() for r in rows]
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(_json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    if as_json:
+        click.echo(_json.dumps(payload, indent=2, default=str))
+        return
+
+    console.print(
+        f"\n[bold magenta]TVLAB -HIGH SCANNER[/bold magenta] | "
+        f"RS>={rs_min:.0f}% Breakouts Evaluated: {len(rows)} | Approved: {len(approved)} | Errors: {len(errors)}"
+    )
+    if approved:
+        cols = [
+            ("Symbol", "left", -1), ("Trigger", "left", 1), ("RS%", "right", 0),
+            ("Contract", "left", 0), ("LTP", "right", 0), ("Limit", "right", -1),
+            ("Spread%", "right", 1), ("Vol / OI", "right", 1),
+            ("SL / T1+50% / T2+90%", "right", 0), ("IV/RV", "right", 2), ("Flow", "left", 0),
+        ]
+        body = []
+        for r in approved:
+            k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+            body.append([
+                r.symbol, r.trigger, f"{r.rs_pct:.0f}%" if r.rs_pct is not None else "-",
+                f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or 'CE'}".strip(),
+                _cell(r.option_ltp), _cell(r.opt_entry_limit), _cell(r.spread_pct),
+                f"{r.option_volume:,d}/{r.option_oi:,d}",
+                f"{_cell(r.prem_stop)}/{_cell(r.prem_target1)}/{_cell(r.prem_target2)}",
+                _cell(r.iv_rv_ratio), str(r.wall_flow or "-"),
+            ])
+        _print_fitted(f"Approved -high Option Breakout Picks ({len(approved)}/{len(rows)})", cols, body, hint="pass --json")
+        _print_high_execution_plans(approved)
+    else:
+        console.print("[yellow]No -high candidates passed all filters right now.[/yellow]")
+
+    if vetoed and not approved_only:
+        v_cols = [
+            ("Symbol", "left", -1), ("Trigger", "left", 1), ("RS%", "right", 0),
+            ("Contract", "left", 0), ("LTP", "right", 0), ("Vol / OI", "right", 1),
+            ("Spread%", "right", 1), ("Flow", "left", 1), ("Vetoes", "left", -1),
+        ]
+        v_rows = []
+        for r in vetoed:
+            k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+            v_rows.append([
+                r.symbol, r.trigger, f"{r.rs_pct:.0f}%" if r.rs_pct is not None else "-",
+                f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or 'CE'}".strip() if r.strike else "-",
+                _cell(r.option_ltp), f"{r.option_volume:,d}/{r.option_oi:,d}",
+                _cell(r.spread_pct), str(r.wall_flow or "-"), ", ".join(r.vetoes),
+            ])
+        _print_fitted("RS>=90% Breakout Near-Misses / Vetoed", v_cols, v_rows, hint="pass --json", wrap=("Vetoes",))
+
+
 @cli.command("approved")
-@click.option("--top-fo", type=int, default=40, show_default=True,
-              help="NIFTY + top N liquid F&O names for intraday option scan")
+@click.option("--top-fo", type=int, default=100, show_default=True,
+              help="NIFTY + top N liquid F&O names for intraday & high option scans")
 @click.option("--capital", type=float, default=100_000.0, show_default=True,
               help="account capital in INR for lot & delivery slot sizing")
 @click.option("--max-slots", type=int, default=8, show_default=True,
@@ -3538,6 +3717,8 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
               help="max delivery swing picks per sector")
 @click.option("--strong-only", is_flag=True,
               help="exclude Weak intraday option tier; keep Strong options + delivery picks")
+@click.option("--no-high", is_flag=True,
+              help="exclude -high option breakout scanner picks")
 @click.option("--all-approved", is_flag=True,
               help="include extra approved delivery setups beyond max-slots * PICK limit")
 @click.option("--refresh-weekly", is_flag=True,
@@ -3552,7 +3733,7 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
               help="optional path to write approved-only JSON report")
 @click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
 @_catch_data_error
-def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
+def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only, no_high,
                  all_approved, refresh_weekly, live_bar, no_swing_options,
                  cached, no_log, out_path, as_json) -> None:
     """Scan all NSE setups and display ONLY approved stocks with full Entry/Exit details."""
@@ -3578,6 +3759,7 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
             use_cache=cached,
             include_sector_rs=not cached,
             include_news=not cached,
+            include_high=not no_high,
         )
 
     if not no_log and report.options_all_weak:
@@ -3586,6 +3768,7 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
     opt_picks = [(r, "STRONG") for r in report.options_strong_approved]
     if not strong_only:
         opt_picks.extend((r, "WEAK") for r in report.options_weak_approved)
+    high_picks = [] if no_high else list(getattr(report, "high_approved", []) or [])
 
     del_picks = list(report.delivery_selected)
     if all_approved and report.delivery_approved:
@@ -3604,6 +3787,7 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
         "breadth_pct": dm.get("breadth_pct"),
         "breadth_ok": dm.get("breadth_ok"),
         "options_approved": [{**r.to_dict(), "tier": tier} for r, tier in opt_picks],
+        "options_high_approved": [{**r.to_dict(), "tier": "HIGH"} for r in high_picks],
         "delivery_approved": [r.to_dict() for r in del_picks],
         "swing_option_overlays": [o.to_dict() for o in fo_ov],
         "errors": report.errors,
@@ -3620,10 +3804,10 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
     b_lbl = f"{b_pct:.1f}% ({'ON >=45%' if dm.get('breadth_ok') else 'OFF <45%'})" if b_pct is not None else "-"
     console.print(
         f"\n[bold cyan]TVLAB APPROVED STOCKS ONLY[/bold cyan] | As-of: {report.as_of_ist} IST | "
-        f"NIFTY 500 Breadth: {b_lbl} | Options={len(opt_picks)} | Delivery={len(del_picks)}"
+        f"NIFTY 500 Breadth: {b_lbl} | Options={len(opt_picks)} | High={len(high_picks)} | Delivery={len(del_picks)}"
     )
 
-    if not opt_picks and not del_picks:
+    if not opt_picks and not high_picks and not del_picks:
         console.print("[yellow]No approved stocks passed all filters right now.[/yellow]")
         if report.errors:
             console.print(f"[dim]Scan errors ({len(report.errors)}): {report.errors[:3]}[/dim]")
@@ -3662,6 +3846,26 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only,
             title="Intraday Option Execution Plan (Approved):",
             tier_map={(r.symbol, r.setup): tier for r, tier in opt_picks},
         )
+
+    if high_picks:
+        h_cols = [
+            ("Tier", "center", 0), ("Symbol", "left", -1), ("Trigger", "left", 1),
+            ("RS%", "right", 0), ("Contract", "left", 0), ("Limit", "right", -1),
+            ("Spread%", "right", 1), ("SL / T1 / T2", "right", 0), ("Qty", "right", 2),
+        ]
+        h_rows = []
+        for r in high_picks:
+            k_lbl = int(r.strike) if (r.strike is not None and float(r.strike).is_integer()) else r.strike
+            h_rows.append([
+                "[bold magenta]HIGH[/bold magenta]",
+                r.symbol, r.trigger, f"{r.rs_pct:.0f}%" if r.rs_pct is not None else "-",
+                f"{r.expiry or ''} {k_lbl or '-'} {r.option_type or 'CE'}".strip(),
+                _cell(r.opt_entry_limit), _cell(r.spread_pct),
+                f"{_cell(r.prem_stop)}/{_cell(r.prem_target1)}/{_cell(r.prem_target2)}",
+                f"{r.recommended_lots}L" if r.recommended_lots else "-",
+            ])
+        _print_fitted(f"1b. Approved -high Breakout Options ({len(high_picks)})", h_cols, h_rows, hint="pass --json")
+        _print_high_execution_plans(high_picks)
 
     if del_picks:
         del_cols = [
@@ -3769,8 +3973,8 @@ def paper_enable(host, api_key, env_file) -> None:
 
 @paper_cmd.command("scan-trade")
 @click.option("--symbols", default=None, help="comma-separated symbols (default: live NIFTY + top F&O)")
-@click.option("--top-fo", type=int, default=40, show_default=True)
-@click.option("--tier", type=click.Choice(["strong", "weak", "both"]), default="weak", show_default=True,
+@click.option("--top-fo", type=int, default=100, show_default=True)
+@click.option("--tier", type=click.Choice(["strong", "weak", "high", "both", "all"]), default="weak", show_default=True,
               help="which option approval tier to convert into paper orders")
 @click.option("--with-delivery", is_flag=True, help="also include approved Top-500 delivery picks")
 @click.option("--product", type=click.Choice(["MIS", "NRML"]), default="MIS", show_default=True,
@@ -3839,11 +4043,14 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
                 http=http, top_fo=top_fo, option_symbols=syms, capital=capital,
                 use_cache=cached, include_sector_rs=not cached, include_news=not cached,
                 include_swing_options=False,
+                include_high=tier in ("high", "all"),
             )
-            if tier in ("strong", "both"):
+            if tier in ("strong", "both", "all"):
                 _collect_opt(rep.options_strong_approved, "STRONG")
-            if tier in ("weak", "both"):
+            if tier in ("weak", "both", "all"):
                 _collect_opt(rep.options_weak_approved, "WEAK")
+            if tier in ("high", "all"):
+                _collect_opt(getattr(rep, "high_approved", []), "HIGH")
             for dc in rep.delivery_selected:
                 try:
                     orders.append(order_from_delivery_candidate(
@@ -3852,24 +4059,40 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
                 except OpenAlgoError as exc:
                     skipped.append(str(exc))
         else:
-            if tier in ("strong", "both"):
+            if tier in ("strong", "both", "all"):
                 strong_c, _ = scan_live_options(
                     cfg_intra, syms, http=http,
                     rules=OptionFilterConfig(capital=capital, include_sector_rs=not cached, include_news=not cached),
                     use_cache=cached, signal_engine="both", top_fo=0 if cached else top_fo,
                 )
                 _collect_opt(strong_c, "STRONG")
-            if tier in ("weak", "both"):
+            if tier in ("weak", "both", "all"):
                 weak_c, _ = scan_live_options(
                     cfg_intra, syms, http=http,
                     rules=OptionFilterConfig.weak(capital=capital, include_sector_rs=not cached, include_news=not cached),
-                    use_cache=cached or (tier == "both"), signal_engine="both",
+                    use_cache=cached or (tier in ("both", "all")), signal_engine="both",
                     top_fo=0 if cached else top_fo,
                 )
                 seen_syms = {o.symbol for o in orders}
                 _collect_opt(
                     [c for c in weak_c if c.approved and c.symbol not in seen_syms],
                     "WEAK",
+                )
+            if tier in ("high", "all"):
+                from .screener.high_scan import HighFilterConfig, scan_high_momentum
+
+                high_c, _ = scan_high_momentum(
+                    cfg_intra, syms, http=http,
+                    rules=HighFilterConfig(
+                        top_fo=top_fo, capital=capital,
+                        include_sector_rs=not cached, include_news=not cached,
+                    ),
+                    use_cache=cached,
+                )
+                seen_syms = {o.symbol for o in orders}
+                _collect_opt(
+                    [c for c in high_c if c.approved and c.symbol not in seen_syms],
+                    "HIGH",
                 )
 
     orders = orders[:max(1, int(max_orders))]
