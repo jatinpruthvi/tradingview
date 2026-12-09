@@ -106,6 +106,7 @@ class WatchConfig:
     market_close_hhmm: str = "15:30"
     auto_execute: bool = False         # dry-run suggestions unless True (--execute)
     auto_close_eod: bool = True
+    force_global_squareoff: bool = False  # allow OpenAlgo /closeposition (whole account)
     enable_analyzer: bool = False
     allow_duplicate: bool = False
     include_sector_rs: bool = True
@@ -402,6 +403,7 @@ class PaperWatchSession:
                 and not self._eod_closed_done
                 and self.client is not None
             ):
+                tagged_eod: List[Dict[str, Any]] = []
                 try:
                     tagged_eod = self.exit_manager.close_all_eod(
                         self.client,
@@ -412,24 +414,45 @@ class PaperWatchSession:
                 except Exception as exc:  # noqa: BLE001
                     errors["eod_close_tagged"] = f"{type(exc).__name__}: {exc}"
 
-                if not eod_orders:
-                    strats = (
-                        sorted(self._submitted_strategies)
-                        if self._submitted_strategies
-                        else [self.client.config.strategy]
-                    )
-                    for strat in strats:
-                        try:
-                            resp = self.client.close_position(
-                                strategy=strat,
-                                auto_enable_analyzer=self.wcfg.enable_analyzer,
+                base_strategy = self.client.config.strategy or "tvlab"
+                if self.wcfg.force_global_squareoff:
+                    # Explicit opt-in only: OpenAlgo's /closeposition ignores the
+                    # strategy argument and flattens every position in the account.
+                    # Runs after tagged exits too, so it really leaves the account flat.
+                    try:
+                        resp = self.client.close_position(
+                            strategy=base_strategy,
+                            auto_enable_analyzer=self.wcfg.enable_analyzer,
+                        )
+                        eod_orders.append(
+                            {"action": "GLOBAL_SQUAREOFF", "strategy": base_strategy,
+                             "execution_status": "EOD_EXIT_EXECUTED", "response": resp}
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors["eod_close:global"] = f"{type(exc).__name__}: {exc}"
+                elif not eod_orders:
+                    already_closed = {
+                        (str(o.get("symbol") or "").upper(), str(o.get("exchange") or "").upper())
+                        for o in tagged_eod
+                        if o.get("symbol")
+                    }
+                    try:
+                        scoped = self.client.close_strategy_positions(
+                            strategy_prefix=base_strategy,
+                            product=self.wcfg.product,
+                            auto_enable_analyzer=self.wcfg.enable_analyzer,
+                            exclude_symbols=already_closed,
+                        )
+                        eod_orders.extend(scoped["executed"])
+                        errors.update(scoped["errors"])
+                        if scoped["unattributed"]:
+                            errors["eod_close_unattributed"] = (
+                                f"{scoped['unattributed']} unit(s) left open: no strategy tag "
+                                "attributed them (use --force-global-close to flatten the account)"
                             )
-                            eod_orders.append(
-                                {"action": "CLOSE_ALL_MIS", "strategy": strat, "response": resp}
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            errors[f"eod_close:{strat}"] = f"{type(exc).__name__}: {exc}"
-                if eod_orders and not errors:
+                    except Exception as exc:  # noqa: BLE001
+                        errors["eod_close:scoped"] = f"{type(exc).__name__}: {exc}"
+                if not errors:
                     self._eod_closed_done = True
                     if self.wcfg.product == "MIS":
                         self.exit_manager.reset()
@@ -681,7 +704,18 @@ class PaperWatchSession:
         cycles = 0
         interval = max(1, int(self.wcfg.interval_sec))
         while True:
-            res = self.run_once()
+            try:
+                res = self.run_once()
+            except Exception as exc:  # noqa: BLE001
+                # A single failed cycle (broker hiccup, one bad symbol) must not
+                # end an all-day watcher; surface it and keep polling.
+                log.exception("watch cycle failed")
+                res = WatchCycleResult(
+                    timestamp_ist=self.now_fn().strftime("%Y-%m-%d %H:%M:%S"),
+                    state="CYCLE_ERROR",
+                    errors={"cycle": f"{type(exc).__name__}: {exc}"},
+                    orders_submitted_today=self._orders_submitted_today,
+                )
             history.append(res)
             if on_cycle is not None:
                 on_cycle(res)

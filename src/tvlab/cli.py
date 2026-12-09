@@ -4356,9 +4356,13 @@ def paper_orders(host, api_key, env_file, as_json) -> None:
 
 
 @paper_cmd.command("close-all")
-@click.option("--strategy", default=None)
+@click.option("--strategy", default=None,
+              help="only square off positions tagged with this strategy (A/B __exit_mode variants included)")
 @click.option("--all-tiers/--single", default=True, show_default=True,
-              help="when --strategy is omitted, also close tvlab_strong/weak/high/delivery/swing_opt")
+              help="when --strategy is omitted, close every tvlab-prefixed tier/A-B variant")
+@click.option("--force", is_flag=True,
+              help="ALSO call OpenAlgo /closeposition, which squares off EVERY position in the account, "
+                   "including strategies not opened by tvlab")
 @click.option("--exit-state", "exit_state_path", type=click.Path(path_type=Path),
               default=Path("data/cache/paper_open_positions.json"), show_default=True,
               help="cancel any tracked resting SL-M orders & clear persisted watch state if present")
@@ -4367,36 +4371,68 @@ def paper_orders(host, api_key, env_file, as_json) -> None:
 @click.option("--api-key", default=None)
 @click.option("--env-file", type=click.Path(path_type=Path), default=None)
 @_catch_data_error
-def paper_close_all(strategy, all_tiers, exit_state_path, enable_analyzer, host, api_key, env_file) -> None:
-    """Square off all open paper positions for ``--strategy`` (and tier/A-B variants) cleanly."""
+def paper_close_all(strategy, all_tiers, force, exit_state_path, enable_analyzer, host, api_key, env_file) -> None:
+    """Square off tvlab paper positions without touching other strategies' positions.
+
+    OpenAlgo's ``/closeposition`` ignores the strategy it is given and closes the
+    whole account. tvlab therefore attributes open positions to strategies from
+    the tradebook and exits each one individually with a tagged ``SELL MARKET``.
+    Pass ``--force`` only when an account-wide square-off is really intended.
+    """
     from .execution.exit_manager import PositionExitManager
-    from .execution.openalgo import resolve_strategy_name
-    from .execution.report import CANONICAL_TIERS
 
     client = _openalgo_client(host, api_key, strategy, env_file)
+    base = client.config.strategy or "tvlab"
     tagged_closed = []
     if exit_state_path is not None and exit_state_path.exists():
         mgr = PositionExitManager(state_path=exit_state_path)
         if mgr.positions:
             tagged_closed = mgr.close_all_eod(
-                client, product=None, auto_enable_analyzer=enable_analyzer,
+                client, product=None, strategy=strategy,
+                auto_enable_analyzer=enable_analyzer,
             )
             if strategy is None:
                 mgr.reset()
 
-    if strategy or not all_tiers:
-        resp = client.close_position(strategy=strategy, auto_enable_analyzer=enable_analyzer)
-        console.print(f"[bold green]Closed paper positions[/bold green]: {tagged_closed or resp}")
-        return
+    already_closed = {
+        (str(e.get("symbol") or "").upper(), str(e.get("exchange") or "").upper())
+        for e in tagged_closed
+        if e.get("symbol")
+    }
+    if strategy:
+        scoped = client.close_strategy_positions(
+            strategy=strategy, auto_enable_analyzer=enable_analyzer,
+            exclude_symbols=already_closed,
+        )
+    elif all_tiers:
+        scoped = client.close_strategy_positions(
+            strategy_prefix=base, auto_enable_analyzer=enable_analyzer,
+            exclude_symbols=already_closed,
+        )
+    else:
+        scoped = client.close_strategy_positions(
+            strategy=base, auto_enable_analyzer=enable_analyzer,
+            exclude_symbols=already_closed,
+        )
 
-    base = client.config.strategy or "tvlab"
-    strats = [base] + [resolve_strategy_name(base, t) for t in CANONICAL_TIERS]
-    responses: Dict[str, Any] = {}
+    summary: Dict[str, Any] = {
+        "strategy_scoped": scoped["executed"],
+        "errors": scoped["errors"],
+    }
     if tagged_closed:
-        responses["tagged_eod"] = tagged_closed
-    for st in strats:
-        responses[st] = client.close_position(strategy=st, auto_enable_analyzer=enable_analyzer)
-    console.print(f"[bold green]Closed paper positions[/bold green]: {responses}")
+        summary["tagged_eod"] = tagged_closed
+
+    if force:
+        summary["global_squareoff"] = client.close_position(
+            strategy=strategy, auto_enable_analyzer=enable_analyzer,
+        )
+    elif scoped["unattributed"]:
+        console.print(
+            "[yellow]Left "
+            f"{scoped['unattributed']} unit(s) open that could not be attributed to a strategy. "
+            "Re-run with --force to square off the entire OpenAlgo account.[/yellow]"
+        )
+    console.print(f"[bold green]Closed paper positions[/bold green]: {summary}")
 
 
 def _make_watch_session(cfg_intra, wcfg, *, client, http, quote_feed):
@@ -4426,6 +4462,9 @@ def _make_watch_session(cfg_intra, wcfg, *, client, http, quote_feed):
               help="turn ON OpenAlgo Analyzer Mode automatically if OFF")
 @click.option("--no-eod-close", is_flag=True,
               help="do not auto-close MIS positions at 15:15 IST")
+@click.option("--force-global-close", is_flag=True,
+              help="EOD fallback: call OpenAlgo /closeposition, which squares off EVERY account position "
+                   "(default: only exits tagged positions tvlab can attribute to a strategy)")
 @click.option("--exit-mode", default="dynamic", show_default=True,
               help="exit arm(s): dynamic | static | off | ab (all 3 A/B arms simultaneously) | comma list")
 @click.option("--tag-exit-mode", is_flag=True,
@@ -4458,7 +4497,7 @@ def _make_watch_session(cfg_intra, wcfg, *, client, http, quote_feed):
 @_catch_data_error
 def paper_watch(interval, top_fo, tier, product, market_order, chain_source,
                 max_orders_day, max_orders_cycle, capital, execute, enable_analyzer,
-                no_eod_close, exit_mode, tag_exit_mode, breakeven_pct, trail_pct,
+                no_eod_close, force_global_close, exit_mode, tag_exit_mode, breakeven_pct, trail_pct,
                 entry_timeout_min, protect_broker_sl, no_spark, no_sector, no_news, log_to, no_log, max_cycles, once,
                 fyers_creds, host, api_key, strategy, env_file, as_json) -> None:
     """Continuously scan every ``--interval`` seconds with daily/batch caching.
@@ -4489,6 +4528,7 @@ def paper_watch(interval, top_fo, tier, product, market_order, chain_source,
         chain_source=chain_source,
         auto_execute=execute,
         auto_close_eod=not no_eod_close,
+        force_global_squareoff=force_global_close,
         enable_analyzer=enable_analyzer,
         include_sector_rs=not no_sector,
         include_news=not no_news,

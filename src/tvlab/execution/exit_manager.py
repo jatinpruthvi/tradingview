@@ -426,7 +426,12 @@ class PositionExitManager:
         if tp_px is None and entry_px > 0:
             tp_px = round(entry_px * self.cfg.default_tp_mult, 2)
 
-        inferred_lot = lot_size or (resolve_lot_size(req.underlying) if req.underlying else None) or int(req.quantity)
+        inferred_lot = (
+            lot_size
+            or getattr(req, "lot_size", None)
+            or (resolve_lot_size(req.underlying) if req.underlying else None)
+            or int(req.quantity)
+        )
         ts = (opened_at or datetime.now(_IST)).isoformat(timespec="seconds")
 
         key = (req.symbol, req.exchange, req.product, req.strategy)
@@ -628,7 +633,11 @@ class PositionExitManager:
                     fill_avg = float(ob_entry.get("average_price") or ob_entry.get("price") or 0.0)
                     if fill_avg > 0:
                         pos.entry_price = fill_avg
-                        pos.best_option_ltp = max(pos.best_option_ltp, fill_avg)
+                        # The pre-fill peak was the LIMIT price, not a traded
+                        # price. Reset it to the actual fill so a favorable fill
+                        # cannot look like an instant +X% run-up (and trigger a
+                        # trailing stop above the market).
+                        pos.best_option_ltp = fill_avg
                         if pos.initial_option_stop is None:
                             pos.initial_option_stop = round(fill_avg * (1.0 - self.cfg.default_sl_pct), 2)
                             pos.active_option_stop = pos.initial_option_stop
@@ -914,6 +923,7 @@ class PositionExitManager:
         client: OpenAlgoClient,
         *,
         product: Optional[str] = "MIS",
+        strategy: Optional[str] = None,
         auto_enable_analyzer: bool = False,
     ) -> List[Dict[str, Any]]:
         """Close open tracked positions individually so each arm keeps its strategy tag.
@@ -921,9 +931,14 @@ class PositionExitManager:
         OpenAlgo's ``/closeposition`` stamps ``strategy='AUTO_SQUARE_OFF'`` across all
         merged positions; placing per-position ``SELL MARKET`` exits preserves
         ``tvlab_weak__dynamic``, ``tvlab_weak__static``, ``tvlab_weak__off`` in ``sandbox_trades``.
+
+        ``strategy`` limits exits to that tag (including its ``__<exit_mode>`` A/B
+        variants); omit it to close every tracked position.
         """
         if not self.positions:
             return []
+
+        wanted = (strategy or "").strip().lower()
 
         book_map: Dict[Tuple[str, str, str], float] = {}
         try:
@@ -942,6 +957,10 @@ class PositionExitManager:
         for key, pos in list(self.positions.items()):
             if product and pos.product.upper() != product.upper():
                 continue
+            if wanted:
+                tag = pos.strategy.strip().lower()
+                if tag != wanted and not tag.startswith(wanted + "__"):
+                    continue
             if pos.qty_remaining <= 0:
                 to_remove.append(key)
                 continue

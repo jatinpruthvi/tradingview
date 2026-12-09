@@ -485,8 +485,9 @@ def test_paper_scan_trade_tier_all_uses_single_global_scan(monkeypatch):
 
 
 def test_watch_session_tracks_submitted_strategies_at_eod(tmp_path):
-    today = date(2026, 12, 9)
     closed_strategies = []
+    placed = []
+    book = {"qty": 0}
 
     class FakeClient:
         config = OpenAlgoConfig(api_key="k", strategy="tvlab", require_analyzer=True)
@@ -498,9 +499,22 @@ def test_watch_session_tracks_submitted_strategies_at_eod(tmp_path):
             return {"orders": []}
 
         def positionbook(self):
-            return []
+            if book["qty"] <= 0:
+                return []
+            return [{
+                "symbol": "SBIN29DEC26800CE", "exchange": "NFO", "product": "MIS",
+                "quantity": book["qty"], "average_price": 22.0, "ltp": 24.0,
+            }]
+
+        def tradebook(self):
+            return [{
+                "strategy": "tvlab_weak", "symbol": "SBIN29DEC26800CE",
+                "exchange": "NFO", "product": "MIS", "action": "BUY", "quantity": 750,
+            }]
 
         def place_order(self, order, auto_enable_analyzer=False):
+            placed.append(order)
+            book["qty"] += order.quantity if order.action == "BUY" else -order.quantity
             return {"status": "success", "orderid": "999"}
 
         def close_position(self, *, strategy=None, auto_enable_analyzer=False):
@@ -550,10 +564,16 @@ def test_watch_session_tracks_submitted_strategies_at_eod(tmp_path):
         assert r1.orders[0]["execution_status"] == "SUBMITTED_ANALYZER"
         assert (tmp_path / "watch_log.jsonl").exists()
 
-        # At EOD 15:16 IST, close_position receives "tvlab_weak" (not bare "tvlab")
+        # At EOD 15:16 IST, the tracked position is sold individually with its
+        # own strategy tag; the account-wide /closeposition is never called.
         clock["now"] = datetime(2026, 12, 9, 15, 16, tzinfo=IST)
         r2 = sess.run_once()
         assert r2.state == "EOD_CLOSED"
-        assert closed_strategies == ["tvlab_weak"]
+        assert closed_strategies == []
+        sells = [o for o in placed if o.action == "SELL"]
+        assert len(sells) == 1
+        assert sells[0].strategy == "tvlab_weak"
+        assert sells[0].pricetype == "MARKET"
+        assert sells[0].quantity == 750
     finally:
         watch_mod.scan_live_options = orig_scan

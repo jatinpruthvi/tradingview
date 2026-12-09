@@ -102,6 +102,7 @@ def test_pending_limit_entry_fill_sync_and_timeout_cancel():
     assert evs_fill == []
     assert tp.entry_status == "FILLED"
     assert tp.entry_price == 19.50
+    assert tp.best_option_ltp >= tp.entry_price
 
     # Case 2: Second pending LIMIT never fills within 5m -> cancelled cleanly
     ob_orders.append({
@@ -119,6 +120,70 @@ def test_pending_limit_entry_fill_sync_and_timeout_cancel():
     assert len(can_ev) == 1
     assert can_ev[0]["reason"] == "ENTRY_TIMEOUT"
     assert cancelled == [{"apikey": "k", "orderid": "E-2", "strategy": "tvlab_strong"}]
+
+
+def test_favorable_limit_fill_does_not_trigger_false_trailing_stop():
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=IST)
+    ob_orders = [{
+        "orderid": "E-1", "symbol": "SBIN29DEC26800CE", "exchange": "NFO",
+        "strategy": "tvlab_weak", "order_status": "open", "price": 20.0,
+    }]
+    pos_book = []
+
+    def poster(url, payload, timeout):
+        if url.endswith("/analyzer"):
+            return {"status": "success", "data": {"analyze_mode": True}}
+        if url.endswith("/orderbook"):
+            return {"status": "success", "data": {"orders": ob_orders}}
+        if url.endswith("/positionbook"):
+            return {"status": "success", "data": pos_book}
+        raise AssertionError(url)
+
+    client = OpenAlgoClient(OpenAlgoConfig(api_key="k"), poster=poster)
+    mgr = PositionExitManager(ExitPolicyConfig(mode="dynamic", entry_timeout_min=0.0))
+    req = OpenAlgoOrderRequest(
+        symbol="SBIN29DEC26800CE", exchange="NFO", action="BUY", quantity=750,
+        pricetype="LIMIT", product="MIS", price=20.0, strategy="tvlab_weak",
+        underlying="SBIN", option_stop=8.0, option_target=40.0,
+    )
+    tp = mgr.register_order(req, spot_entry=800.0, opened_at=t0, lot_size=750, entry_orderid="E-1")
+    assert tp is not None and tp.entry_status == "PENDING"
+
+    # Deeply favorable fill at 12.00, then the option trades at 13.00.
+    ob_orders[0].update({"order_status": "complete", "average_price": 12.0})
+    pos_book.append({
+        "symbol": "SBIN29DEC26800CE", "exchange": "NFO", "product": "MIS",
+        "quantity": 750, "average_price": 12.0, "ltp": 13.0,
+    })
+    events = mgr.sync_and_evaluate(client, spot_prices={"SBIN": 800.0}, now_ist=t0 + timedelta(minutes=3))
+    assert events == []
+    assert tp.entry_price == 12.0
+    assert tp.best_option_ltp == 13.0
+    assert tp.active_option_stop is None or tp.active_option_stop <= 12.0
+
+
+def test_register_order_uses_request_lot_size_for_partial_tp(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tvlab.execution.openalgo import order_from_option_candidate
+
+    monkeypatch.setattr("tvlab.execution.exit_manager.resolve_lot_size", lambda *a, **k: None)
+    cand = SimpleNamespace(
+        symbol="SBIN", expiry="29-Dec-2026", strike=800.0, option_type="CE",
+        lot_size=750, recommended_lots=2, option_ltp=40.0, opt_entry_limit=40.0,
+        premium_stop=24.0, premium_target=80.0, underlying_stop=790.0, setup="ORB",
+    )
+    req = order_from_option_candidate(cand, strategy="tvlab", tier="WEAK")
+    assert req.quantity == 1500
+    assert req.lot_size == 750
+
+    mgr = PositionExitManager(ExitPolicyConfig(mode="dynamic"), state_path=tmp_path / "p.json")
+    tp = mgr.register_order(
+        req, spot_entry=800.0, opened_at=datetime(2026, 12, 9, 10, 0, tzinfo=IST),
+    )
+    assert tp is not None
+    assert tp.lot_size == 750
+    assert tp.qty_remaining // tp.lot_size == 2
 
 
 def test_broker_protective_sl_child_place_modify_cancel_and_native_fill():

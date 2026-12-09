@@ -182,11 +182,116 @@ def test_watch_session_caches_daily_and_prefilters_quiet_vs_breakout():
     r5 = sess.run_once()
     assert r5.state == "NO_NEW_ENTRIES"
 
-    # Cycle 6: 15:16 IST -> EOD_CLOSED triggers close_position once
+    # Cycle 6: 15:16 IST -> EOD_CLOSED, but no positions are open and no
+    # strategy can be attributed, so the account-wide /closeposition is NOT sent.
     clock["now"] = datetime(2026, 12, 9, 15, 16, tzinfo=IST)
     r6 = sess.run_once()
     assert r6.state == "EOD_CLOSED"
-    assert len(closed) == 1
+    assert closed == []
+
+
+def _eod_watch(force: bool):
+    placed, globals_ = [], []
+
+    def poster(url, payload, timeout):
+        if url.endswith("/analyzer"):
+            return {"status": "success", "data": {"analyze_mode": True}}
+        if url.endswith("/positionbook"):
+            return {"status": "success", "data": [
+                {"symbol": "AAA29DEC26100CE", "exchange": "NFO", "product": "MIS", "quantity": 175},
+            ]}
+        if url.endswith("/tradebook"):
+            return {"status": "success", "data": [
+                {"strategy": "tvlab_weak", "symbol": "AAA29DEC26100CE", "exchange": "NFO",
+                 "product": "MIS", "action": "BUY", "quantity": 175},
+            ]}
+        if url.endswith("/placeorder"):
+            placed.append(payload)
+            return {"status": "success", "orderid": "CLS-1"}
+        if url.endswith("/closeposition"):
+            globals_.append(payload)
+            return {"status": "success", "closed_positions": 1}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    class FakeNse:
+        def trading_holidays(self):
+            return []
+
+    client = OpenAlgoClient(OpenAlgoConfig(api_key="k", strategy="tvlab"), poster=poster)
+    sess = PaperWatchSession(
+        load_config("indian_equities", "intraday"),
+        WatchConfig(
+            auto_execute=True, product="MIS", include_sector_rs=False,
+            force_global_squareoff=force,
+        ),
+        client=client,
+        symbols=[],
+        nse_source=FakeNse(),
+        now_fn=lambda: datetime(2026, 12, 9, 15, 16, tzinfo=IST),
+    )
+    return sess, placed, globals_
+
+
+def test_watch_eod_is_strategy_scoped_and_global_close_needs_force():
+    sess, placed, globals_ = _eod_watch(force=False)
+    res = sess.run_once()
+    assert res.state == "EOD_CLOSED"
+    assert [(p["symbol"], p["action"], p["strategy"]) for p in placed] == [
+        ("AAA29DEC26100CE", "SELL", "tvlab_weak")
+    ]
+    assert globals_ == []
+
+    forced_sess, forced_placed, forced_globals = _eod_watch(force=True)
+    forced_res = forced_sess.run_once()
+    assert forced_res.state == "EOD_CLOSED"
+    assert forced_placed == []
+    assert len(forced_globals) == 1
+    assert forced_globals[0]["strategy"] == "tvlab"
+
+    # --force-global-close still flattens after tagged exits succeeded.
+    tagged_sess, tagged_placed, tagged_globals = _eod_watch(force=True)
+    from tvlab.execution.openalgo import OpenAlgoOrderRequest
+
+    tagged_sess.exit_manager.register_order(
+        OpenAlgoOrderRequest(
+            symbol="AAA29DEC26100CE", exchange="NFO", action="BUY", quantity=175,
+            price=80.0, product="MIS", strategy="tvlab_weak", underlying="AAA",
+        ),
+        opened_at=datetime(2026, 12, 9, 10, 0, tzinfo=IST),
+    )
+    tagged_res = tagged_sess.run_once()
+    assert tagged_res.state == "EOD_CLOSED"
+    assert [(p["action"], p["strategy"]) for p in tagged_placed] == [("SELL", "tvlab_weak")]
+    assert len(tagged_globals) == 1
+
+
+def test_run_loop_survives_a_failed_cycle():
+    from tvlab.execution.watch import WatchCycleResult
+
+    class FakeNse:
+        def trading_holidays(self):
+            return []
+
+    sess = PaperWatchSession(
+        load_config("indian_equities", "intraday"),
+        WatchConfig(interval_sec=1),
+        symbols=[],
+        nse_source=FakeNse(),
+        sleep_fn=lambda _: None,
+    )
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("broker hiccup")
+        return WatchCycleResult(timestamp_ist="2026-12-09 10:05:00", state="SCANNED")
+
+    sess.run_once = flaky  # type: ignore[method-assign]
+    history = sess.run_loop(max_cycles=2)
+    assert [r.state for r in history] == ["CYCLE_ERROR", "SCANNED"]
+    assert "broker hiccup" in history[0].errors["cycle"]
+    assert calls["n"] == 2
 
 
 def test_cli_paper_watch_once_json(monkeypatch):

@@ -180,6 +180,121 @@ def test_execute_paper_orders_dry_run_and_duplicate_skip():
     assert live_sim[1]["orderid"] is not None
 
 
+def test_execute_paper_orders_isolates_one_rejected_order():
+    placed = []
+
+    def poster(url, payload, timeout):
+        if url.endswith("/analyzer"):
+            return {"status": "success", "data": {"analyze_mode": True}}
+        if url.endswith("/orderbook"):
+            return {"status": "success", "data": {"orders": []}}
+        if url.endswith("/positionbook"):
+            return {"status": "success", "data": []}
+        if url.endswith("/placeorder"):
+            if payload["symbol"] == "BAD":
+                raise OpenAlgoError("OpenAlgo placeorder returned error: rejected")
+            placed.append(payload)
+            return {"status": "success", "orderid": "OK-1"}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    client = OpenAlgoClient(OpenAlgoConfig(api_key="k"), poster=poster)
+    bad = OpenAlgoOrderRequest(symbol="BAD", exchange="NFO", action="BUY", quantity=75, price=10.0)
+    good = OpenAlgoOrderRequest(symbol="GOOD", exchange="NFO", action="BUY", quantity=75, price=10.0)
+
+    rows = execute_paper_orders(client, [bad, good], dry_run=False, skip_duplicates=False)
+    assert [r["execution_status"] for r in rows] == ["ORDER_ERROR", "SUBMITTED_ANALYZER"]
+    assert "rejected" in rows[0]["error"]
+    assert rows[0]["orderid"] is None
+    assert rows[1]["orderid"] == "OK-1"
+    assert [p["symbol"] for p in placed] == ["GOOD"]
+
+
+def test_close_strategy_positions_is_scoped_and_never_calls_global_close():
+    calls = []
+    placed = []
+
+    def poster(url, payload, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/analyzer"):
+            return {"status": "success", "data": {"analyze_mode": True}}
+        if url.endswith("/positionbook"):
+            return {"status": "success", "data": [
+                {"symbol": "AAA", "exchange": "NFO", "product": "MIS", "quantity": 150},
+                {"symbol": "BBB", "exchange": "NFO", "product": "MIS", "quantity": 75},
+                {"symbol": "MANUAL", "exchange": "NSE", "product": "MIS", "quantity": 10},
+            ]}
+        if url.endswith("/tradebook"):
+            return {"status": "success", "data": [
+                {"strategy": "tvlab_weak", "symbol": "AAA", "exchange": "NFO",
+                 "product": "MIS", "action": "BUY", "quantity": 150},
+                {"strategy": "tvlab_strong__dynamic", "symbol": "BBB", "exchange": "NFO",
+                 "product": "MIS", "action": "BUY", "quantity": 75},
+            ]}
+        if url.endswith("/placeorder"):
+            placed.append(payload)
+            return {"status": "success", "orderid": f"CLS-{len(placed)}"}
+        if url.endswith("/closeposition"):
+            raise AssertionError("strategy-scoped close must not call /closeposition")
+        raise AssertionError(f"unexpected URL: {url}")
+
+    client = OpenAlgoClient(OpenAlgoConfig(api_key="k", strategy="tvlab"), poster=poster)
+
+    only_weak = client.close_strategy_positions(strategy="tvlab_weak")
+    assert [p["symbol"] for p in placed] == ["AAA"]
+    assert placed[0]["action"] == "SELL" and placed[0]["strategy"] == "tvlab_weak"
+    assert placed[0]["pricetype"] == "MARKET"
+    assert only_weak["executed"][0]["quantity"] == 150
+    # BBB (other strategy) and MANUAL (no strategy tag) are left alone.
+    assert only_weak["unattributed"] == 85
+    assert "closeposition" not in calls
+
+    placed.clear()
+    by_prefix = client.close_strategy_positions(strategy_prefix="tvlab")
+    assert sorted(p["strategy"] for p in placed) == ["tvlab_strong__dynamic", "tvlab_weak"]
+    assert by_prefix["unattributed"] == 10
+
+
+def test_cli_close_all_requires_force_for_account_wide_squareoff(monkeypatch, tmp_path):
+    calls = []
+    placed = []
+
+    def poster(url, payload, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/analyzer"):
+            return {"status": "success", "data": {"analyze_mode": True}}
+        if url.endswith("/positionbook"):
+            return {"status": "success", "data": [
+                {"symbol": "AAA", "exchange": "NFO", "product": "MIS", "quantity": 150},
+            ]}
+        if url.endswith("/tradebook"):
+            return {"status": "success", "data": [
+                {"strategy": "tvlab_weak", "symbol": "AAA", "exchange": "NFO",
+                 "product": "MIS", "action": "BUY", "quantity": 150},
+            ]}
+        if url.endswith("/placeorder"):
+            placed.append(payload)
+            return {"status": "success", "orderid": "CLS-1"}
+        if url.endswith("/closeposition"):
+            return {"status": "success", "closed_positions": 1}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr(
+        cli_mod, "_openalgo_client",
+        lambda *a, **k: OpenAlgoClient(OpenAlgoConfig(api_key="k"), poster=poster),
+    )
+    runner = CliRunner()
+    exit_state = tmp_path / "no_state.json"
+
+    scoped = runner.invoke(cli, ["paper", "close-all", "--exit-state", str(exit_state)])
+    assert scoped.exit_code == 0, scoped.output
+    assert [p["symbol"] for p in placed] == ["AAA"]
+    assert "closeposition" not in calls
+
+    forced = runner.invoke(cli, ["paper", "close-all", "--force", "--exit-state", str(exit_state)])
+    assert forced.exit_code == 0, forced.output
+    assert "closeposition" in calls
+
+
 def test_cli_paper_commands_and_scan_trade(monkeypatch, tmp_path):
     monkeypatch.setattr(cli_mod.console, "_width", 140, raising=False)
     env_f = tmp_path / "openalgo.env"
@@ -201,6 +316,15 @@ def test_cli_paper_commands_and_scan_trade(monkeypatch, tmp_path):
             return {"status": "success", "data": {"orders": placed}}
         if url.endswith("/positionbook"):
             return {"status": "success", "data": positions}
+        if url.endswith("/tradebook"):
+            return {"status": "success", "data": [
+                {
+                    "strategy": p.get("strategy"), "symbol": p["symbol"],
+                    "exchange": p["exchange"], "product": p["product"],
+                    "action": p["action"], "quantity": p["quantity"],
+                }
+                for p in placed
+            ]}
         if url.endswith("/placeorder"):
             placed.append({"orderid": "OA-77", **payload, "order_status": "complete", "timestamp": "14:25:00"})
             positions.append({

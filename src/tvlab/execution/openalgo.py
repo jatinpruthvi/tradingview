@@ -255,6 +255,9 @@ class OpenAlgoOrderRequest:
     underlying: Optional[str] = None
     setup: Optional[str] = None
     tier: Optional[str] = None
+    #: Contract lot size (advisory). Lets the exit manager count lots for
+    #: partial profit-taking without re-resolving the underlying.
+    lot_size: Optional[int] = None
     spot_stop: Optional[float] = None
     option_stop: Optional[float] = None
     option_target: Optional[float] = None
@@ -352,6 +355,7 @@ def order_from_option_candidate(
         underlying=str(cand.symbol).upper(),
         setup=setup_lbl,
         tier=tier,
+        lot_size=int(lot_sz),
         spot_stop=spot_sl,
         option_stop=sl_px,
         option_target=tp_px,
@@ -394,6 +398,7 @@ def order_from_delivery_candidate(
         underlying=str(cand.symbol).upper(),
         setup=getattr(cand, "setup", None),
         tier=tier,
+        lot_size=1,  # cash-equity shares, not F&O contracts
         spot_stop=getattr(cand, "stop_price", None),
         option_stop=getattr(cand, "stop_price", None),
         option_target=getattr(cand, "target_price", None),
@@ -537,10 +542,211 @@ class OpenAlgoClient:
         strategy: Optional[str] = None,
         auto_enable_analyzer: bool = False,
     ) -> Dict[str, Any]:
-        """Square off open positions for ``strategy`` (guarded by Analyzer Mode check)."""
+        """Call OpenAlgo ``/closeposition``.
+
+        .. warning::
+            OpenAlgo accepts only ``strategy`` on this endpoint and ignores it when
+            squaring off: the sandbox closes every open position and the live
+            broker calls ``close_all_positions``. Use
+            :meth:`close_strategy_positions` unless an account-wide square-off is
+            explicitly intended.
+        """
         if self.config.require_analyzer:
             self.ensure_analyzer_mode(auto_enable=auto_enable_analyzer)
         return self._call("closeposition", {"strategy": strategy or self.config.strategy})
+
+    def strategy_open_positions(
+        self,
+        *,
+        strategy: Optional[str] = None,
+        strategy_prefix: Optional[str] = None,
+        product: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Attribute open positions to strategies without closing anything.
+
+        OpenAlgo's positionbook rows carry no strategy, so fills from the
+        tradebook (falling back to filled orderbook rows) are netted per
+        ``(strategy, symbol, exchange, product)`` and then capped by the quantity
+        actually open in the positionbook.
+
+        Returns ``{"positions": [...], "unattributed": <units>}``. Units that no
+        traded strategy accounts for are reported, never assumed.
+        """
+        positions = self.positionbook()
+        available = _open_position_quantities(positions, product=product)
+        try:
+            trades = self.tradebook()
+        except OpenAlgoError:
+            trades = []
+        nets = _net_strategy_quantities(trades)
+        if not nets:
+            try:
+                ob = self.orderbook()
+            except OpenAlgoError:
+                ob = {}
+            nets = _net_strategy_quantities(ob.get("orders") or [], orderbook=True)
+
+        prefix = (strategy_prefix or "").strip()
+        exact = (strategy or "").strip()
+        prod = (product or "").strip().upper()
+        plan: List[Dict[str, Any]] = []
+        for (strat, symbol, exchange, row_product), net_qty in sorted(nets.items()):
+            tag = strat.lower()
+            if exact and tag != exact.lower() and not tag.startswith(exact.lower() + "__"):
+                continue
+            if prefix and not (strat.lower() == prefix.lower() or strat.lower().startswith(prefix.lower() + "_")):
+                continue
+            if prod and row_product != prod:
+                continue
+            key = (symbol, exchange, row_product)
+            avail = available.get(key, 0.0)
+            qty = int(min(round(net_qty), round(avail)))
+            if qty <= 0:
+                continue
+            plan.append(
+                {
+                    "strategy": strat,
+                    "symbol": symbol,
+                    "exchange": exchange,
+                    "product": row_product,
+                    "quantity": qty,
+                }
+            )
+            available[key] = max(0.0, avail - qty)
+
+        return {"positions": plan, "unattributed": int(round(sum(available.values())))}
+
+    def close_strategy_positions(
+        self,
+        *,
+        strategy: Optional[str] = None,
+        strategy_prefix: Optional[str] = None,
+        product: Optional[str] = None,
+        auto_enable_analyzer: bool = False,
+        exclude_symbols: Optional[Iterable[Tuple[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Square off only positions attributable to the requested strategies.
+
+        Each exit is a per-position ``SELL MARKET`` tagged with the position's
+        own strategy, so one arm's EOD close cannot flatten another arm, another
+        tier, or a position opened outside tvlab. Per-order failures are isolated
+        and returned in ``errors`` instead of aborting the remaining exits.
+        """
+        plan = self.strategy_open_positions(
+            strategy=strategy, strategy_prefix=strategy_prefix, product=product,
+        )
+        from .report import strategy_to_tier
+
+        excluded = {(str(s).upper(), str(e).upper()) for s, e in (exclude_symbols or ())}
+        executed: List[Dict[str, Any]] = []
+        errors: Dict[str, str] = {}
+        unattributed = plan["unattributed"]
+        for row in plan["positions"]:
+            sym_key = (str(row["symbol"]).upper(), str(row["exchange"]).upper())
+            if sym_key in excluded:
+                # Already exited as a tracked position; do not double-sell or
+                # report it as unattributed residue.
+                continue
+            req = OpenAlgoOrderRequest(
+                symbol=row["symbol"],
+                exchange=row["exchange"],
+                action="SELL",
+                quantity=int(row["quantity"]),
+                pricetype="MARKET",
+                product=row["product"],
+                price=0.0,
+                strategy=row["strategy"],
+                setup="EOD_SQUAREOFF",
+                tier=strategy_to_tier(row["strategy"], base_strategy=self.config.strategy),
+            )
+            try:
+                resp = self.place_order(req, auto_enable_analyzer=auto_enable_analyzer)
+            except Exception as exc:  # noqa: BLE001
+                errors[f"{row['strategy']}:{row['symbol']}"] = f"{type(exc).__name__}: {exc}"
+                continue
+            executed.append(
+                {
+                    **req.summary_dict(),
+                    "action": "CLOSE_STRATEGY",
+                    "execution_status": "EOD_EXIT_EXECUTED",
+                    "orderid": resp.get("orderid"),
+                    "response": resp,
+                }
+            )
+        return {
+            "strategy": strategy,
+            "strategy_prefix": strategy_prefix,
+            "executed": executed,
+            "errors": errors,
+            "unattributed": unattributed,
+        }
+
+
+def _row_float(row: Mapping[str, Any], *keys: str) -> float:
+    for key in keys:
+        try:
+            val = float(row.get(key) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if val:
+            return val
+    return 0.0
+
+
+def _net_strategy_quantities(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    orderbook: bool = False,
+) -> Dict[Tuple[str, str, str, str], float]:
+    """Signed open quantity per ``(strategy, symbol, exchange, product)``.
+
+    Uses actual fills from the tradebook. When only an orderbook is available,
+    only filled/complete rows are counted so pending or rejected orders do not
+    create phantom exits.
+    """
+    nets: Dict[Tuple[str, str, str, str], float] = {}
+    for row in rows:
+        strategy = str(row.get("strategy") or "").strip()
+        symbol = str(row.get("symbol") or "").strip().upper()
+        exchange = str(row.get("exchange") or "").strip().upper()
+        product = str(row.get("product") or "").strip().upper()
+        action = str(row.get("action") or "").strip().upper()
+        if not strategy or not symbol or action not in ("BUY", "SELL"):
+            continue
+        if orderbook:
+            status = str(row.get("order_status") or "").strip().lower()
+            if status not in ("complete", "filled", "executed"):
+                continue
+            qty = abs(_row_float(row, "filled_quantity", "quantity"))
+        else:
+            qty = abs(_row_float(row, "quantity", "filled_quantity"))
+        if qty <= 0:
+            continue
+        key = (strategy, symbol, exchange, product)
+        nets[key] = nets.get(key, 0.0) + (qty if action == "BUY" else -qty)
+    return {k: v for k, v in nets.items() if v > 1e-9}
+
+
+def _open_position_quantities(
+    positions: Iterable[Mapping[str, Any]],
+    *,
+    product: Optional[str] = None,
+) -> Dict[Tuple[str, str, str], float]:
+    out: Dict[Tuple[str, str, str], float] = {}
+    wanted_product = (product or "").strip().upper()
+    for row in positions:
+        symbol = str(row.get("symbol") or "").strip().upper()
+        exchange = str(row.get("exchange") or "").strip().upper()
+        row_product = str(row.get("product") or "").strip().upper()
+        if not symbol:
+            continue
+        if wanted_product and row_product != wanted_product:
+            continue
+        qty = abs(_row_float(row, "quantity", "netqty", "net_qty", "qty"))
+        if qty > 0:
+            key = (symbol, exchange, row_product)
+            out[key] = out.get(key, 0.0) + qty
+    return out
 
 
 def _existing_active_keys(
@@ -615,7 +821,16 @@ def execute_paper_orders(
             results.append(row)
             continue
 
-        resp = client.place_order(req, auto_enable_analyzer=auto_enable_analyzer)
+        try:
+            resp = client.place_order(req, auto_enable_analyzer=auto_enable_analyzer)
+        except Exception as exc:  # noqa: BLE001
+            # One rejected contract must not discard earlier submissions or abort
+            # the rest of the batch (and the watch cycle).
+            row["execution_status"] = "ORDER_ERROR"
+            row["orderid"] = None
+            row["error"] = f"{type(exc).__name__}: {exc}"
+            results.append(row)
+            continue
         existing_sym.add(sym_key)
         if strat_norm:
             existing_strat.add(strat_key)
