@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -126,25 +127,29 @@ def _ratios_payload():
     }
 
 
-def _rss_bytes():
-    return b"""<?xml version="1.0" encoding="UTF-8"?>
+def _rss_bytes(ref_now: datetime | None = None) -> bytes:
+    base = (ref_now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    pub_p1 = format_datetime(base - timedelta(hours=2), usegmt=True)
+    pub_p2 = format_datetime(base - timedelta(hours=3), usegmt=True)
+    pub_res = format_datetime(base - timedelta(hours=12), usegmt=True)
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel>
   <item>
     <title>Sun Pharma gets USFDA approval for new plant - Economic Times</title>
     <link>https://example.com/1</link>
-    <pubDate>Mon, 07 Dec 2026 07:00:00 GMT</pubDate>
+    <pubDate>{pub_p1}</pubDate>
     <source>Economic Times</source>
   </item>
   <item>
     <title>Sun Pharma gets USFDA approval for new plant - Mint</title>
     <link>https://example.com/dup</link>
-    <pubDate>Mon, 07 Dec 2026 06:00:00 GMT</pubDate>
+    <pubDate>{pub_p2}</pubDate>
     <source>Mint</source>
   </item>
   <item>
     <title>Sun Pharma Q3 profit rises 30% YoY - Moneycontrol</title>
     <link>https://example.com/2</link>
-    <pubDate>Sun, 06 Dec 2026 08:00:00 GMT</pubDate>
+    <pubDate>{pub_res}</pubDate>
     <source>Moneycontrol</source>
   </item>
   <item>
@@ -153,7 +158,7 @@ def _rss_bytes():
     <pubDate>Wed, 01 Oct 2025 08:00:00 GMT</pubDate>
     <source>Reuters</source>
   </item>
-</channel></rss>"""
+</channel></rss>""".encode("utf-8")
 
 
 # ------------------------------------------------------------------ Spark
@@ -254,7 +259,7 @@ def test_google_news_rss_parsing_tagging_and_cache():
     assert tag_headline("Company posts strong Q3 profit") == "RESULTS"
     assert tag_headline("Board opens new plant") == "NEWS"
 
-    parsed = parse_news_rss(_rss_bytes(), days=7, limit=10, now_utc=now_utc)
+    parsed = parse_news_rss(_rss_bytes(now_utc), days=7, limit=10, now_utc=now_utc)
     assert len(parsed) == 2  # duplicate title + old headline removed
     assert parsed[0]["tag"] == "POLICY"
     assert parsed[1]["tag"] == "RESULTS"
@@ -269,7 +274,7 @@ def test_google_news_rss_parsing_tagging_and_cache():
 
     def fetcher(url, timeout):
         calls.append(url)
-        return _rss_bytes()
+        return _rss_bytes(now_utc)
 
     http = Http(fetcher=fetcher, delay=0)
     hl1 = fetch_stock_news("SUNPHARMA", company="Sun Pharma", days=7, http=http, now_utc=now_utc)

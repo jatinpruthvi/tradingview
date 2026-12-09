@@ -56,7 +56,7 @@ def _now_ist() -> datetime:
 #: The record shape. Adding a field is additive (old rows simply lack it); this
 #: tuple exists so a missing column is visible rather than silently NaN-filled.
 RECORD_COLUMNS: Tuple[str, ...] = (
-    "session", "scanned_at", "symbol", "setup", "as_of_ist",
+    "session", "scanned_at", "tier", "symbol", "setup", "as_of_ist",
     "action", "approved", "vetoes", "score",
     "spot", "or_pct", "breakout_level", "underlying_stop", "cur_r",
     "htf_trend", "index_htf_trend", "index_intraday_side", "rv20", "coa_regime",
@@ -93,8 +93,9 @@ def record_from_candidate(
     *,
     session: Optional[str] = None,
     scanned_at: Optional[str] = None,
+    tier: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """One flat record from an ``OptionScanCandidate`` (duck-typed)."""
+    """One flat record from ``OptionScanCandidate``, ``HighScanCandidate``, etc."""
     as_of = str(getattr(candidate, "as_of_ist", "") or "")
     now = _now_ist()
     # ``as_of_ist`` is HH:MM off the bar clock, so it carries no date. The
@@ -108,17 +109,42 @@ def record_from_candidate(
             rec[col] = sess
         elif col == "scanned_at":
             rec[col] = scanned_at or now.isoformat(timespec="seconds")
+        elif col == "tier":
+            t_val = tier if tier is not None else getattr(candidate, "tier", None)
+            rec[col] = str(t_val).upper() if t_val else None
         elif col == "vetoes":
             rec[col] = [str(v) for v in (getattr(candidate, "vetoes", ()) or ())]
+        elif col == "setup":
+            rec[col] = _plain(getattr(candidate, "setup", None) or getattr(candidate, "trigger", None))
+        elif col == "underlying_stop":
+            val = getattr(candidate, "underlying_stop", None)
+            rec[col] = _plain(val if val is not None else getattr(candidate, "spot_stop", None))
+        elif col == "premium_stop":
+            val = getattr(candidate, "premium_stop", None)
+            if val is None:
+                val = getattr(candidate, "entry_prem_stop", None)
+            if val is None:
+                val = getattr(candidate, "prem_stop", None)
+            rec[col] = _plain(val)
+        elif col == "premium_target":
+            val = getattr(candidate, "premium_target", None)
+            if val is None:
+                val = getattr(candidate, "entry_prem_target", None)
+            if val is None:
+                val = getattr(candidate, "prem_target2", None)
+            if val is None:
+                val = getattr(candidate, "prem_target1", None)
+            rec[col] = _plain(val)
         else:
             rec[col] = _plain(getattr(candidate, col, None))
     return rec
 
 
-def log_key(rec: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+def log_key(rec: Mapping[str, Any]) -> Tuple[str, str, str, str, str]:
     """Identity of a scan row: re-running the same scan must not append twice."""
     return (
         str(rec.get("session") or ""),
+        str(rec.get("tier") or ""),
         str(rec.get("symbol") or ""),
         str(rec.get("setup") or ""),
         str(rec.get("as_of_ist") or ""),
@@ -131,6 +157,7 @@ def append_scan_log(
     *,
     session: Optional[str] = None,
     scanned_at: Optional[str] = None,
+    tier: Optional[str] = None,
     dedupe: bool = True,
 ) -> int:
     """Append ``candidates`` to the JSONL log; return the number of new rows.
@@ -141,7 +168,7 @@ def append_scan_log(
     if path is None:
         return 0
     p = Path(path)
-    recs = [record_from_candidate(c, session=session, scanned_at=scanned_at)
+    recs = [record_from_candidate(c, session=session, scanned_at=scanned_at, tier=tier)
             for c in candidates]
     if not recs:
         return 0

@@ -177,6 +177,34 @@ def _default_post_json(url: str, payload: Dict[str, Any], timeout: float) -> Dic
     return data
 
 
+def resolve_strategy_name(
+    base_strategy: str,
+    tier: Optional[str] = None,
+    exit_mode: Optional[str] = None,
+) -> str:
+    """Tag OpenAlgo ``strategy`` by scanner tier and optional A/B exit mode.
+
+    Examples
+    --------
+    - ``resolve_strategy_name("tvlab", "HIGH") -> "tvlab_high"``
+    - ``resolve_strategy_name("tvlab", "WEAK", "dynamic") -> "tvlab_weak__dynamic"``
+    """
+    base = (base_strategy or "tvlab").strip() or "tvlab"
+    out = base
+    if tier:
+        norm = str(tier).strip().lower().replace("-", "_").replace(" ", "_")
+        alias = {"swing_options": "swing_opt", "swing": "swing_opt"}.get(norm, norm)
+        suffix = f"_{alias}"
+        if not out.lower().endswith(suffix):
+            out = f"{out}{suffix}"
+    if exit_mode:
+        em = str(exit_mode).strip().lower().replace("-", "_")
+        em_suffix = f"__{em}"
+        if not out.lower().endswith(em_suffix):
+            out = f"{out}{em_suffix}"
+    return out
+
+
 def format_openalgo_nfo_symbol(
     symbol: str,
     expiry: str,
@@ -232,7 +260,8 @@ class OpenAlgoOrderRequest:
     option_target: Optional[float] = None
 
     def to_placeorder_payload(self, api_key: str) -> Dict[str, Any]:
-        px = round(float(self.price), 2) if self.pricetype.upper() != "MARKET" else 0.0
+        pt = self.pricetype.upper().strip()
+        px = round(float(self.price), 2) if pt not in ("MARKET", "SL-M") else 0.0
         trig = round(float(self.trigger_price), 2) if self.trigger_price else 0.0
         return {
             "apikey": api_key,
@@ -240,7 +269,7 @@ class OpenAlgoOrderRequest:
             "symbol": self.symbol,
             "action": self.action.upper(),
             "exchange": self.exchange.upper(),
-            "pricetype": self.pricetype.upper(),
+            "pricetype": pt,
             "product": self.product.upper(),
             "quantity": int(self.quantity),
             "price": px,
@@ -261,6 +290,8 @@ def order_from_option_candidate(
     lots_override: Optional[int] = None,
     lot_map: Optional[Mapping[str, int]] = None,
     tier: Optional[str] = None,
+    tag_by_tier: bool = True,
+    exit_mode: Optional[str] = None,
 ) -> OpenAlgoOrderRequest:
     """Convert an approved ``OptionScanCandidate`` (or ``SwingOptionOverlay``) into an NFO BUY order."""
     expiry = getattr(cand, "expiry", None)
@@ -294,11 +325,20 @@ def order_from_option_candidate(
         tp_px = getattr(cand, "premium_target", None)
     if tp_px is None:
         tp_px = getattr(cand, "prem_target1", None)
+    if sl_px is None and ltp_px is not None and float(ltp_px) > 0 and str(tier or "").upper() == "SWING_OPT":
+        sl_px = round(float(ltp_px) * 0.60, 2)
+    if tp_px is None and ltp_px is not None and float(ltp_px) > 0 and str(tier or "").upper() == "SWING_OPT":
+        tp_px = round(float(ltp_px) * 2.00, 2)
 
     spot_sl = getattr(cand, "underlying_stop", None)
     if spot_sl is None:
         spot_sl = getattr(cand, "spot_stop", None)
     setup_lbl = getattr(cand, "setup", None) or getattr(cand, "trigger", None)
+    tagged_strat = (
+        resolve_strategy_name(strategy, tier, exit_mode=exit_mode)
+        if tag_by_tier
+        else resolve_strategy_name(strategy, exit_mode=exit_mode)
+    )
 
     return OpenAlgoOrderRequest(
         symbol=nfo_sym,
@@ -308,7 +348,7 @@ def order_from_option_candidate(
         pricetype=pt,
         product=product.upper().strip(),
         price=round(float(ref_px), 2) if (pt != "MARKET" and ref_px is not None) else 0.0,
-        strategy=strategy,
+        strategy=tagged_strat,
         underlying=str(cand.symbol).upper(),
         setup=setup_lbl,
         tier=tier,
@@ -325,6 +365,9 @@ def order_from_delivery_candidate(
     product: str = "CNC",
     pricetype: str = "LIMIT",
     shares_override: Optional[int] = None,
+    tier: str = "DELIVERY",
+    tag_by_tier: bool = True,
+    exit_mode: Optional[str] = None,
 ) -> OpenAlgoOrderRequest:
     """Convert an approved ``DeliverySwingCandidate`` into an NSE equity BUY order."""
     qty = int(shares_override) if shares_override is not None else int(getattr(cand, "recommended_shares", 0) or 0)
@@ -334,6 +377,11 @@ def order_from_delivery_candidate(
     pt = pricetype.upper().strip()
     if pt != "MARKET" and (px is None or float(px) <= 0):
         raise OpenAlgoError(f"{cand.symbol}: missing entry price for delivery LIMIT order")
+    tagged_strat = (
+        resolve_strategy_name(strategy, tier, exit_mode=exit_mode)
+        if tag_by_tier
+        else resolve_strategy_name(strategy, exit_mode=exit_mode)
+    )
     return OpenAlgoOrderRequest(
         symbol=str(cand.symbol).replace(".NS", "").upper().strip(),
         exchange="NSE",
@@ -342,10 +390,10 @@ def order_from_delivery_candidate(
         pricetype=pt,
         product=product.upper().strip(),
         price=round(float(px), 2) if (pt != "MARKET" and px is not None) else 0.0,
-        strategy=strategy,
+        strategy=tagged_strat,
         underlying=str(cand.symbol).upper(),
         setup=getattr(cand, "setup", None),
-        tier="DELIVERY",
+        tier=tier,
         spot_stop=getattr(cand, "stop_price", None),
         option_stop=getattr(cand, "stop_price", None),
         option_target=getattr(cand, "target_price", None),
@@ -436,6 +484,11 @@ class OpenAlgoClient:
         data = resp.get("data")
         return data if isinstance(data, dict) else resp
 
+    def quotes(self, symbol: str, exchange: str = "NSE") -> Dict[str, Any]:
+        resp = self._call("quotes", {"symbol": symbol, "exchange": exchange})
+        data = resp.get("data")
+        return data if isinstance(data, dict) else resp
+
     # ---------------------------------------------------------- order routing
     def place_order(
         self,
@@ -449,8 +502,34 @@ class OpenAlgoClient:
         payload = order.to_placeorder_payload(self.config.api_key)
         return self._call("placeorder", payload)
 
-    def cancel_order(self, order_id: str) -> Dict[str, Any]:
-        return self._call("cancelorder", {"orderid": str(order_id)})
+    def modify_order(
+        self,
+        order_id: str,
+        order: OpenAlgoOrderRequest,
+        *,
+        auto_enable_analyzer: bool = False,
+    ) -> Dict[str, Any]:
+        """Modify an open/trigger-pending order via OpenAlgo ``/api/v1/modifyorder``."""
+        if self.config.require_analyzer:
+            self.ensure_analyzer_mode(auto_enable=auto_enable_analyzer)
+        payload = order.to_placeorder_payload(self.config.api_key)
+        payload["orderid"] = str(order_id)
+        return self._call("modifyorder", payload)
+
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        strategy: Optional[str] = None,
+        auto_enable_analyzer: bool = False,
+    ) -> Dict[str, Any]:
+        """Cancel an open/trigger-pending order via OpenAlgo ``/api/v1/cancelorder``."""
+        if self.config.require_analyzer:
+            self.ensure_analyzer_mode(auto_enable=auto_enable_analyzer)
+        return self._call(
+            "cancelorder",
+            {"orderid": str(order_id), "strategy": strategy or self.config.strategy},
+        )
 
     def close_position(
         self,
@@ -464,25 +543,33 @@ class OpenAlgoClient:
         return self._call("closeposition", {"strategy": strategy or self.config.strategy})
 
 
-def _existing_active_keys(client: OpenAlgoClient) -> set[Tuple[str, str]]:
-    """Keys ``(SYMBOL, EXCHANGE)`` already open/completed in orderbook or open in positions."""
-    keys: set[Tuple[str, str]] = set()
+def _existing_active_keys(
+    client: OpenAlgoClient,
+) -> Tuple[set[Tuple[str, str]], set[Tuple[str, str, str]]]:
+    """Return ``((SYMBOL, EXCHANGE), (SYMBOL, EXCHANGE, STRATEGY))`` active keys."""
+    sym_keys: set[Tuple[str, str]] = set()
+    strat_keys: set[Tuple[str, str, str]] = set()
     try:
         ob = client.orderbook()
         for o in ob.get("orders") or []:
             st = str(o.get("order_status") or "").lower()
             if st in ("open", "pending", "complete", "trigger pending", "after market order req received"):
-                keys.add((str(o.get("symbol") or "").upper(), str(o.get("exchange") or "").upper()))
+                sym = str(o.get("symbol") or "").upper()
+                exch = str(o.get("exchange") or "").upper()
+                strat = str(o.get("strategy") or "").strip().lower()
+                sym_keys.add((sym, exch))
+                if strat:
+                    strat_keys.add((sym, exch, strat))
     except Exception:  # noqa: BLE001
         pass
     try:
         for p in client.positionbook():
             qty = float(p.get("quantity") or p.get("netqty") or 0.0)
             if abs(qty) > 0:
-                keys.add((str(p.get("symbol") or "").upper(), str(p.get("exchange") or "").upper()))
+                sym_keys.add((str(p.get("symbol") or "").upper(), str(p.get("exchange") or "").upper()))
     except Exception:  # noqa: BLE001
         pass
-    return keys
+    return sym_keys, strat_keys
 
 
 def execute_paper_orders(
@@ -492,21 +579,28 @@ def execute_paper_orders(
     dry_run: bool = True,
     skip_duplicates: bool = True,
     auto_enable_analyzer: bool = False,
+    dedupe_by_strategy: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Preview or submit ``orders`` to OpenAlgo Analyzer Mode safely."""
     if not orders:
         return []
 
-    existing: set[Tuple[str, str]] = set()
+    existing_sym: set[Tuple[str, str]] = set()
+    existing_strat: set[Tuple[str, str, str]] = set()
     if not dry_run:
         if client.config.require_analyzer:
             client.ensure_analyzer_mode(auto_enable=auto_enable_analyzer)
         if skip_duplicates:
-            existing = _existing_active_keys(client)
+            existing_sym, existing_strat = _existing_active_keys(client)
 
     results: List[Dict[str, Any]] = []
     for req in orders:
-        key = (req.symbol.upper(), req.exchange.upper())
+        sym_key = (req.symbol.upper(), req.exchange.upper())
+        strat_norm = str(req.strategy or "").strip().lower()
+        strat_key = (*sym_key, strat_norm)
+        use_strat_dedupe = (
+            dedupe_by_strategy if dedupe_by_strategy is not None else ("__" in strat_norm)
+        )
         row = req.summary_dict()
         if dry_run:
             row["execution_status"] = "DRY_RUN"
@@ -514,14 +608,17 @@ def execute_paper_orders(
             results.append(row)
             continue
 
-        if skip_duplicates and key in existing:
+        is_dup = (strat_key in existing_strat) if use_strat_dedupe else (sym_key in existing_sym)
+        if skip_duplicates and is_dup:
             row["execution_status"] = "SKIPPED_DUPLICATE"
             row["orderid"] = None
             results.append(row)
             continue
 
         resp = client.place_order(req, auto_enable_analyzer=auto_enable_analyzer)
-        existing.add(key)
+        existing_sym.add(sym_key)
+        if strat_norm:
+            existing_strat.add(strat_key)
         row["execution_status"] = "SUBMITTED_ANALYZER"
         row["orderid"] = resp.get("orderid") or (resp.get("data") or {}).get("orderid")
         row["response"] = resp

@@ -2681,7 +2681,7 @@ def options_scan(market, style, config, symbols, max_entry_r, min_wall_dist,
         )
 
     if not no_log and rows:
-        n_logged = append_scan_log(log_to, rows)
+        n_logged = append_scan_log(log_to, rows, tier="WEAK" if weak else "STRONG")
         if n_logged and not as_json:
             console.print(
                 f"[dim]{n_logged} candidate row(s) appended to {log_to} - "
@@ -3380,8 +3380,13 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
             include_news=not cached,
         )
 
-    if not no_log and report.options_all_weak:
-        append_scan_log(DEFAULT_SCAN_LOG, report.options_all_weak)
+    if not no_log:
+        if getattr(report, "options_all_strong", None):
+            append_scan_log(DEFAULT_SCAN_LOG, report.options_all_strong, tier="STRONG")
+        if report.options_all_weak:
+            append_scan_log(DEFAULT_SCAN_LOG, report.options_all_weak, tier="WEAK")
+        if getattr(report, "high_all", None):
+            append_scan_log(DEFAULT_SCAN_LOG, report.high_all, tier="HIGH")
 
     payload = report.to_dict()
     if approved_only:
@@ -3616,12 +3621,17 @@ def global_scan_cmd(top_fo, capital, max_slots, max_per_sector, refresh_weekly,
 @click.option("--capital", type=float, default=100_000.0, show_default=True)
 @click.option("--cached", is_flag=True, help="reuse cached 1d/5m bars")
 @click.option("--approved-only", is_flag=True, help="omit near-misses / vetoed rows")
+@click.option("--log", "log_to", type=click.Path(path_type=Path),
+              default=DEFAULT_SCAN_LOG, show_default=False,
+              help="append evaluated HIGH setups to this JSONL forward log")
+@click.option("--no-log", is_flag=True, help="do not write the forward scan log")
 @click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
               help="optional path to write JSON output")
 @click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
 @_catch_data_error
 def high_scan_cmd(symbols, top_fo, rs_min, min_vol, min_oi, max_spread, max_iv_rv,
-                  allow_no_covering, capital, cached, approved_only, out_path, as_json) -> None:
+                  allow_no_covering, capital, cached, approved_only, log_to, no_log,
+                  out_path, as_json) -> None:
     """High-convexity option breakout scanner (RS>=90% + Call Short Covering, Vol>=1000, Spr<=2%)."""
     import json as _json
     from .screener.high_scan import HighFilterConfig, scan_high_momentum
@@ -3645,6 +3655,9 @@ def high_scan_cmd(symbols, top_fo, rs_min, min_vol, min_oi, max_spread, max_iv_r
         rows, errors = scan_high_momentum(
             cfg, syms, http=http, rules=rules, use_cache=cached,
         )
+
+    if not no_log and rows:
+        append_scan_log(log_to, rows, tier="HIGH")
 
     approved = [r for r in rows if r.approved]
     vetoed = [r for r in rows if not r.approved]
@@ -3762,8 +3775,13 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only, no_hig
             include_high=not no_high,
         )
 
-    if not no_log and report.options_all_weak:
-        append_scan_log(DEFAULT_SCAN_LOG, report.options_all_weak)
+    if not no_log:
+        if getattr(report, "options_all_strong", None):
+            append_scan_log(DEFAULT_SCAN_LOG, report.options_all_strong, tier="STRONG")
+        if report.options_all_weak:
+            append_scan_log(DEFAULT_SCAN_LOG, report.options_all_weak, tier="WEAK")
+        if not no_high and getattr(report, "high_all", None):
+            append_scan_log(DEFAULT_SCAN_LOG, report.high_all, tier="HIGH")
 
     opt_picks = [(r, "STRONG") for r in report.options_strong_approved]
     if not strong_only:
@@ -3974,8 +3992,13 @@ def paper_enable(host, api_key, env_file) -> None:
 @paper_cmd.command("scan-trade")
 @click.option("--symbols", default=None, help="comma-separated symbols (default: live NIFTY + top F&O)")
 @click.option("--top-fo", type=int, default=100, show_default=True)
-@click.option("--tier", type=click.Choice(["strong", "weak", "high", "both", "all"]), default="weak", show_default=True,
-              help="which option approval tier to convert into paper orders")
+@click.option(
+    "--tier",
+    type=click.Choice(["strong", "weak", "high", "delivery", "swing_opt", "both", "all"]),
+    default="weak",
+    show_default=True,
+    help="which scanner tier to convert into OpenAlgo paper orders (multi-tier/all uses one shared global pass)",
+)
 @click.option("--with-delivery", is_flag=True, help="also include approved Top-500 delivery picks")
 @click.option("--product", type=click.Choice(["MIS", "NRML"]), default="MIS", show_default=True,
               help="NFO option product type")
@@ -3989,6 +4012,16 @@ def paper_enable(host, api_key, env_file) -> None:
               help="actually POST orders to OpenAlgo Analyzer (omit for dry-run preview)")
 @click.option("--allow-duplicate", is_flag=True,
               help="submit even if symbol+exchange already has an order/position today")
+@click.option("--exit-mode", default="dynamic", show_default=True,
+              help="exit arm(s): dynamic | static | off | ab (all 3 simultaneously) | comma list (e.g. dynamic,static)")
+@click.option("--tag-exit-mode", is_flag=True,
+              help="always append __<exit_mode> to strategy name even in single-mode runs")
+@click.option("--exit-state", "exit_state_path", type=click.Path(path_type=Path), default=None,
+              help="optional JSON path to persist open A/B arms for `tvlab paper watch`")
+@click.option("--log", "log_to", type=click.Path(path_type=Path),
+              default=DEFAULT_SCAN_LOG, show_default=False,
+              help="append evaluated candidates by tier to scan_log.jsonl")
+@click.option("--no-log", is_flag=True, help="do not write to scan_log.jsonl")
 @click.option("--host", default=None)
 @click.option("--api-key", default=None)
 @click.option("--strategy", default=None)
@@ -3997,14 +4030,22 @@ def paper_enable(host, api_key, env_file) -> None:
 @_catch_data_error
 def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order, max_orders,
                      capital, cached, enable_analyzer, execute, allow_duplicate,
+                     exit_mode, tag_exit_mode, exit_state_path, log_to, no_log,
                      host, api_key, strategy, env_file, as_json) -> None:
     """Scan live setups and route approved picks to OpenAlgo Analyzer Mode.
+
+    Every scanner tags its OpenAlgo orders with its tier suffix (``tvlab_strong``,
+    ``tvlab_weak``, ``tvlab_high``, ``tvlab_delivery``, ``tvlab_swing_opt``) so
+    ``tvlab paper report`` can compare performance across months of testing.
+    Pass ``--exit-mode ab`` (or e.g. ``dynamic,static``) to fan each signal into
+    separate ``__dynamic``, ``__static``, ``__off`` A/B strategy arms at once.
 
     Dry-run by default: prints exact OpenAlgo NFO/NSE payloads. Pass ``--execute``
     to submit into OpenAlgo's Analyzer sandbox (refuses if Analyzer Mode is OFF
     unless ``--enable-analyzer`` is also set).
     """
     import json as _json
+    from .execution.exit_manager import ExitPolicyConfig, PositionExitManager, parse_exit_modes
     from .execution.openalgo import (
         OpenAlgoError,
         execute_paper_orders,
@@ -4012,6 +4053,12 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
         order_from_option_candidate,
     )
     from .screener.options_scan import OptionFilterConfig, scan_live_options
+
+    try:
+        exit_modes = parse_exit_modes(exit_mode)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--exit-mode") from exc
+    do_tag_mode = bool(tag_exit_mode) or (len(exit_modes) > 1)
 
     cfg_intra = _cfg("indian_equities", "intraday", None, ())
     syms = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
@@ -4021,20 +4068,39 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
 
     orders = []
     skipped: List[str] = []
+    seen_syms: set = set()
+    spot_by_underlying: Dict[str, float] = {}
 
-    def _collect_opt(cands, lbl: str) -> None:
+    def _collect_opt(cands, lbl: str, *, require_approved: bool = True, ord_product: Optional[str] = None) -> None:
         for c in cands:
-            if not c.approved:
+            if require_approved and not getattr(c, "approved", False):
                 continue
-            try:
-                orders.append(order_from_option_candidate(
-                    c, strategy=strat_name, product=product, pricetype=pricetype, tier=lbl,
-                ))
-            except OpenAlgoError as exc:
-                skipped.append(str(exc))
+            added_sym: Optional[str] = None
+            spot_val = getattr(c, "spot", None)
+            if spot_val is not None:
+                spot_by_underlying[str(getattr(c, "symbol", "")).upper()] = float(spot_val)
+            for em in exit_modes:
+                try:
+                    req = order_from_option_candidate(
+                        c,
+                        strategy=strat_name,
+                        product=ord_product or product,
+                        pricetype=pricetype,
+                        tier=lbl,
+                        exit_mode=(em if do_tag_mode else None),
+                    )
+                    if req.symbol in seen_syms:
+                        break
+                    orders.append(req)
+                    added_sym = req.symbol
+                except OpenAlgoError as exc:
+                    skipped.append(str(exc))
+            if added_sym is not None:
+                seen_syms.add(added_sym)
 
+    use_global_pass = bool(with_delivery) or tier in ("both", "all", "delivery", "swing_opt")
     with console.status("scanning live setups for OpenAlgo paper routing..."):
-        if with_delivery:
+        if use_global_pass:
             from .screener.global_scan import run_global_scan
 
             cfg_deliv = _cfg("indian_equities", "position", None, ())
@@ -4042,60 +4108,83 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
                 cfg_intra, cfg_deliv,
                 http=http, top_fo=top_fo, option_symbols=syms, capital=capital,
                 use_cache=cached, include_sector_rs=not cached, include_news=not cached,
-                include_swing_options=False,
+                include_swing_options=tier in ("swing_opt", "all"),
                 include_high=tier in ("high", "all"),
             )
             if tier in ("strong", "both", "all"):
+                if not no_log and getattr(rep, "options_all_strong", None):
+                    append_scan_log(log_to, rep.options_all_strong, tier="STRONG")
                 _collect_opt(rep.options_strong_approved, "STRONG")
             if tier in ("weak", "both", "all"):
+                if not no_log and rep.options_all_weak:
+                    append_scan_log(log_to, rep.options_all_weak, tier="WEAK")
                 _collect_opt(rep.options_weak_approved, "WEAK")
             if tier in ("high", "all"):
+                if not no_log and getattr(rep, "high_all", None):
+                    append_scan_log(log_to, rep.high_all, tier="HIGH")
                 _collect_opt(getattr(rep, "high_approved", []), "HIGH")
-            for dc in rep.delivery_selected:
-                try:
-                    orders.append(order_from_delivery_candidate(
-                        dc, strategy=strat_name, product="CNC", pricetype=pricetype,
-                    ))
-                except OpenAlgoError as exc:
-                    skipped.append(str(exc))
-        else:
-            if tier in ("strong", "both", "all"):
-                strong_c, _ = scan_live_options(
-                    cfg_intra, syms, http=http,
-                    rules=OptionFilterConfig(capital=capital, include_sector_rs=not cached, include_news=not cached),
-                    use_cache=cached, signal_engine="both", top_fo=0 if cached else top_fo,
-                )
-                _collect_opt(strong_c, "STRONG")
-            if tier in ("weak", "both", "all"):
-                weak_c, _ = scan_live_options(
-                    cfg_intra, syms, http=http,
-                    rules=OptionFilterConfig.weak(capital=capital, include_sector_rs=not cached, include_news=not cached),
-                    use_cache=cached or (tier in ("both", "all")), signal_engine="both",
-                    top_fo=0 if cached else top_fo,
-                )
-                seen_syms = {o.symbol for o in orders}
-                _collect_opt(
-                    [c for c in weak_c if c.approved and c.symbol not in seen_syms],
-                    "WEAK",
-                )
-            if tier in ("high", "all"):
-                from .screener.high_scan import HighFilterConfig, scan_high_momentum
+            if with_delivery or tier in ("delivery", "all"):
+                for dc in rep.delivery_selected:
+                    added_del: Optional[str] = None
+                    for em in exit_modes:
+                        try:
+                            req = order_from_delivery_candidate(
+                                dc,
+                                strategy=strat_name,
+                                product="CNC",
+                                pricetype=pricetype,
+                                tier="DELIVERY",
+                                exit_mode=(em if do_tag_mode else None),
+                            )
+                            if req.symbol in seen_syms:
+                                break
+                            orders.append(req)
+                            added_del = req.symbol
+                        except OpenAlgoError as exc:
+                            skipped.append(str(exc))
+                    if added_del is not None:
+                        seen_syms.add(added_del)
+            if tier in ("swing_opt", "all"):
+                swing_cands = [
+                    ov for ov in (getattr(rep, "swing_option_overlays", []) or [])
+                    if getattr(ov, "fo_eligible", False) and getattr(ov, "option_ltp", None) is not None
+                ]
+                _collect_opt(swing_cands, "SWING_OPT", require_approved=False, ord_product="NRML")
+        elif tier == "strong":
+            strong_c, _ = scan_live_options(
+                cfg_intra, syms, http=http,
+                rules=OptionFilterConfig(capital=capital, include_sector_rs=not cached, include_news=not cached),
+                use_cache=cached, signal_engine="both", top_fo=0 if cached else top_fo,
+            )
+            if not no_log and strong_c:
+                append_scan_log(log_to, strong_c, tier="STRONG")
+            _collect_opt(strong_c, "STRONG")
+        elif tier == "weak":
+            weak_c, _ = scan_live_options(
+                cfg_intra, syms, http=http,
+                rules=OptionFilterConfig.weak(capital=capital, include_sector_rs=not cached, include_news=not cached),
+                use_cache=cached, signal_engine="both",
+                top_fo=0 if cached else top_fo,
+            )
+            if not no_log and weak_c:
+                append_scan_log(log_to, weak_c, tier="WEAK")
+            _collect_opt(weak_c, "WEAK")
+        elif tier == "high":
+            from .screener.high_scan import HighFilterConfig, scan_high_momentum
 
-                high_c, _ = scan_high_momentum(
-                    cfg_intra, syms, http=http,
-                    rules=HighFilterConfig(
-                        top_fo=top_fo, capital=capital,
-                        include_sector_rs=not cached, include_news=not cached,
-                    ),
-                    use_cache=cached,
-                )
-                seen_syms = {o.symbol for o in orders}
-                _collect_opt(
-                    [c for c in high_c if c.approved and c.symbol not in seen_syms],
-                    "HIGH",
-                )
+            high_c, _ = scan_high_momentum(
+                cfg_intra, syms, http=http,
+                rules=HighFilterConfig(
+                    top_fo=top_fo, capital=capital,
+                    include_sector_rs=not cached, include_news=not cached,
+                ),
+                use_cache=cached,
+            )
+            if not no_log and high_c:
+                append_scan_log(log_to, high_c, tier="HIGH")
+            _collect_opt(high_c, "HIGH")
 
-    orders = orders[:max(1, int(max_orders))]
+    orders = orders[: max(1, int(max_orders)) * max(1, len(exit_modes))]
     if not orders:
         if as_json:
             click.echo(_json.dumps({"orders": [], "skipped": skipped}))
@@ -4112,6 +4201,21 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
             skip_duplicates=not allow_duplicate,
             auto_enable_analyzer=enable_analyzer,
         )
+        if exit_state_path is not None:
+            mgr = PositionExitManager(
+                ExitPolicyConfig(mode=exit_modes[0]),
+                state_path=exit_state_path,
+            )
+            for req, r in zip(orders, results):
+                if r.get("execution_status") == "SUBMITTED_ANALYZER":
+                    und_key = (req.underlying or req.symbol).upper()
+                    mgr.register_order(
+                        req,
+                        spot_entry=spot_by_underlying.get(und_key),
+                        exit_mode=(None if do_tag_mode else exit_modes[0]),
+                        entry_orderid=r.get("orderid"),
+                        entry_pricetype=req.pricetype,
+                    )
     else:
         results = [
             {**o.summary_dict(), "execution_status": "DRY_RUN", "orderid": None}
@@ -4124,15 +4228,16 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
 
     mode_lbl = "EXECUTED (Analyzer Mode)" if execute else "DRY-RUN PREVIEW (pass --execute to send)"
     t = Table(title=f"OpenAlgo Paper Orders — {mode_lbl}")
-    for col, justify in (("symbol", "left"), ("exch", "center"), ("action", "center"),
-                         ("qty", "right"), ("type", "center"), ("price", "right"),
-                         ("prod", "center"), ("sl/tgt", "right"), ("status", "left")):
+    for col, justify in (("strategy", "left"), ("symbol", "left"), ("exch", "center"),
+                         ("action", "center"), ("qty", "right"), ("type", "center"),
+                         ("price", "right"), ("prod", "center"), ("sl/tgt", "right"), ("status", "left")):
         t.add_column(col, justify=justify)
     for r in results:
         st_txt = str(r["execution_status"])
         if r.get("orderid"):
             st_txt = f"{st_txt} (#{r['orderid']})"
         t.add_row(
+            str(r.get("strategy") or strat_name),
             str(r["symbol"]), str(r["exchange"]), str(r["action"]),
             str(r["quantity"]), str(r["pricetype"]), _cell(r.get("price")),
             str(r["product"]), f"{_cell(r.get('option_stop'))}/{_cell(r.get('option_target'))}",
@@ -4252,16 +4357,375 @@ def paper_orders(host, api_key, env_file, as_json) -> None:
 
 @paper_cmd.command("close-all")
 @click.option("--strategy", default=None)
+@click.option("--all-tiers/--single", default=True, show_default=True,
+              help="when --strategy is omitted, also close tvlab_strong/weak/high/delivery/swing_opt")
+@click.option("--exit-state", "exit_state_path", type=click.Path(path_type=Path),
+              default=Path("data/cache/paper_open_positions.json"), show_default=True,
+              help="cancel any tracked resting SL-M orders & clear persisted watch state if present")
 @click.option("--enable-analyzer", is_flag=True)
 @click.option("--host", default=None)
 @click.option("--api-key", default=None)
 @click.option("--env-file", type=click.Path(path_type=Path), default=None)
 @_catch_data_error
-def paper_close_all(strategy, enable_analyzer, host, api_key, env_file) -> None:
-    """Square off all open paper positions for ``--strategy`` in OpenAlgo Analyzer Mode."""
+def paper_close_all(strategy, all_tiers, exit_state_path, enable_analyzer, host, api_key, env_file) -> None:
+    """Square off all open paper positions for ``--strategy`` (and tier/A-B variants) cleanly."""
+    from .execution.exit_manager import PositionExitManager
+    from .execution.openalgo import resolve_strategy_name
+    from .execution.report import CANONICAL_TIERS
+
     client = _openalgo_client(host, api_key, strategy, env_file)
-    resp = client.close_position(strategy=strategy, auto_enable_analyzer=enable_analyzer)
-    console.print(f"[bold green]Closed paper positions[/bold green]: {resp}")
+    tagged_closed = []
+    if exit_state_path is not None and exit_state_path.exists():
+        mgr = PositionExitManager(state_path=exit_state_path)
+        if mgr.positions:
+            tagged_closed = mgr.close_all_eod(
+                client, product=None, auto_enable_analyzer=enable_analyzer,
+            )
+            if strategy is None:
+                mgr.reset()
+
+    if strategy or not all_tiers:
+        resp = client.close_position(strategy=strategy, auto_enable_analyzer=enable_analyzer)
+        console.print(f"[bold green]Closed paper positions[/bold green]: {tagged_closed or resp}")
+        return
+
+    base = client.config.strategy or "tvlab"
+    strats = [base] + [resolve_strategy_name(base, t) for t in CANONICAL_TIERS]
+    responses: Dict[str, Any] = {}
+    if tagged_closed:
+        responses["tagged_eod"] = tagged_closed
+    for st in strats:
+        responses[st] = client.close_position(strategy=st, auto_enable_analyzer=enable_analyzer)
+    console.print(f"[bold green]Closed paper positions[/bold green]: {responses}")
+
+
+def _make_watch_session(cfg_intra, wcfg, *, client, http, quote_feed):
+    from .execution.watch import PaperWatchSession
+
+    return PaperWatchSession(
+        cfg_intra, wcfg, client=client, http=http, quote_feed=quote_feed,
+    )
+
+
+@paper_cmd.command("watch")
+@click.option("--interval", type=int, default=60, show_default=True,
+              help="poll interval in seconds (min 15s)")
+@click.option("--top-fo", type=int, default=100, show_default=True,
+              help="NIFTY + top N liquid F&O names")
+@click.option("--tier", type=click.Choice(["strong", "weak", "high", "both", "all"]),
+              default="weak", show_default=True)
+@click.option("--product", type=click.Choice(["MIS", "NRML"]), default="MIS", show_default=True)
+@click.option("--market-order", is_flag=True, help="use MARKET instead of LIMIT @ opt_entry_limit")
+@click.option("--chain-source", type=click.Choice(["auto", "nse", "dhan"]), default="auto", show_default=True)
+@click.option("--max-orders-day", type=int, default=5, show_default=True)
+@click.option("--max-orders-cycle", type=int, default=2, show_default=True)
+@click.option("--capital", type=float, default=100_000.0, show_default=True)
+@click.option("--execute", is_flag=True,
+              help="submit approved picks to OpenAlgo Analyzer Mode (default: print suggestions only)")
+@click.option("--enable-analyzer", is_flag=True,
+              help="turn ON OpenAlgo Analyzer Mode automatically if OFF")
+@click.option("--no-eod-close", is_flag=True,
+              help="do not auto-close MIS positions at 15:15 IST")
+@click.option("--exit-mode", default="dynamic", show_default=True,
+              help="exit arm(s): dynamic | static | off | ab (all 3 A/B arms simultaneously) | comma list")
+@click.option("--tag-exit-mode", is_flag=True,
+              help="always append __<exit_mode> to OpenAlgo strategy name even in single-mode runs")
+@click.option("--breakeven-pct", type=float, default=0.35, show_default=True,
+              help="dynamic mode: option gain fraction to move SL to breakeven (+2% buffer)")
+@click.option("--trail-pct", type=float, default=0.20, show_default=True,
+              help="dynamic mode: trailing stop drawdown fraction off peak option LTP (after +50%)")
+@click.option("--entry-timeout-min", type=float, default=10.0, show_default=True,
+              help="cancel unfilled LIMIT entry orders after N minutes (0 disables)")
+@click.option("--protect-broker-sl", is_flag=True,
+              help="single-arm live/paper safety: place & ratchet resting SELL SL-M child order on OpenAlgo")
+@click.option("--no-spark", is_flag=True, help="disable batch Spark/Fyers Stage-1 pre-filter")
+@click.option("--no-sector", is_flag=True, help="skip Sector RS lookup")
+@click.option("--no-news", is_flag=True, help="skip Google News RSS check")
+@click.option("--log", "log_to", type=click.Path(path_type=Path),
+              default=DEFAULT_SCAN_LOG, show_default=False,
+              help="append scanned setups by tier to this JSONL forward log")
+@click.option("--no-log", is_flag=True, help="do not write to scan_log.jsonl during watch cycles")
+@click.option("--max-cycles", type=int, default=0, show_default=True,
+              help="stop after N cycles (0 = run until 15:15/15:30 IST or Ctrl+C)")
+@click.option("--once", is_flag=True, help="run exactly 1 cycle and exit (same as --max-cycles 1)")
+@click.option("--fyers-creds", type=click.Path(path_type=Path),
+              default=Path("data/cache/creds.env"), show_default=True)
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--strategy", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="emit one JSON line per cycle")
+@_catch_data_error
+def paper_watch(interval, top_fo, tier, product, market_order, chain_source,
+                max_orders_day, max_orders_cycle, capital, execute, enable_analyzer,
+                no_eod_close, exit_mode, tag_exit_mode, breakeven_pct, trail_pct,
+                entry_timeout_min, protect_broker_sl, no_spark, no_sector, no_news, log_to, no_log, max_cycles, once,
+                fyers_creds, host, api_key, strategy, env_file, as_json) -> None:
+    """Continuously scan every ``--interval`` seconds with daily/batch caching.
+
+    Uses Fyers batch quotes or Yahoo ``spark`` (20 symbols/call) for Stage-1
+    checks and caches ``1d`` bars & Sector RS in memory so all-day 1-min
+    polling (09:15-15:30 IST) avoids Yahoo/NSE rate-limit blocks.
+    """
+    import json as _json
+    from .execution.exit_manager import ExitPolicyConfig, parse_exit_modes
+    from .execution.watch import WatchConfig
+
+    try:
+        parsed_modes = parse_exit_modes(exit_mode)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--exit-mode") from exc
+
+    cfg_intra = _cfg("indian_equities", "intraday", None, ())
+    wcfg = WatchConfig(
+        interval_sec=max(15, int(interval)),
+        top_fo=top_fo,
+        tier=tier,
+        product=product,
+        pricetype="MARKET" if market_order else "LIMIT",
+        capital=capital,
+        max_orders_per_day=max_orders_day,
+        max_orders_per_cycle=max_orders_cycle,
+        chain_source=chain_source,
+        auto_execute=execute,
+        auto_close_eod=not no_eod_close,
+        enable_analyzer=enable_analyzer,
+        include_sector_rs=not no_sector,
+        include_news=not no_news,
+        use_batch_prefilter=not no_spark,
+        scan_log_path=None if no_log else log_to,
+        exit_mode=exit_mode,
+        tag_exit_mode=True if (tag_exit_mode or len(parsed_modes) > 1) else None,
+        exit_policy=ExitPolicyConfig(
+            mode=parsed_modes[0],
+            breakeven_at_gain_pct=breakeven_pct,
+            trail_drawdown_pct=trail_pct,
+            entry_timeout_min=entry_timeout_min,
+            protect_broker_sl=bool(protect_broker_sl and len(parsed_modes) == 1),
+        ),
+        exit_state_path=Path("data/cache/paper_open_positions.json"),
+        live_trades_path=Path("data/cache/live_trades.jsonl"),
+    )
+    client = _openalgo_client(host, api_key, strategy, env_file) if execute else None
+    if client is not None and execute:
+        client.ensure_analyzer_mode(auto_enable=enable_analyzer)
+    http = _chain_client()
+
+    quote_feed = None
+    if not no_spark:
+        try:
+            from .data.fyers import load_quote_feed
+
+            f = load_quote_feed(creds_file=fyers_creds)
+            if f.credentials is not None and (f.tokens.access_token and not f.tokens.access_token_expired()):
+                quote_feed = f
+        except Exception:  # noqa: BLE001
+            quote_feed = None
+
+    sess = _make_watch_session(cfg_intra, wcfg, client=client, http=http, quote_feed=quote_feed)
+    limit_cycles = 1 if once else max_cycles
+
+    if not as_json:
+        mode_lbl = "[bold green]AUTO-EXECUTE (Analyzer)[/bold green]" if execute else "[cyan]SUGGESTIONS ONLY (dry-run)[/cyan]"
+        exit_lbl = ",".join(parsed_modes) + (" (A/B tagged)" if wcfg.tag_exit_mode else "")
+        console.print(
+            f"[bold]tvlab paper watch[/bold] | Mode: {mode_lbl} | Tier: {tier} | "
+            f"Exit: {exit_lbl} | Interval: {wcfg.interval_sec}s | Top-FO: {top_fo} | Max/day: {max_orders_day}"
+        )
+
+    def _on_cycle(res) -> None:
+        if as_json:
+            click.echo(_json.dumps(res.to_dict(), default=str))
+            return
+        src_txt = f" prefilter={res.prefilter_source}" if res.prefilter_source else ""
+        console.print(
+            f"[{res.timestamp_ist}] state={res.state}{src_txt} | "
+            f"probed={len(res.triggered_symbols)} | approved={len(res.approved_symbols)} | "
+            f"orders_today={res.orders_submitted_today}"
+        )
+        for o in res.orders:
+            st = o.get("execution_status")
+            if st == "SL_UPDATED":
+                console.print(
+                    f"  -> {st} | {o.get('symbol')} SL ₹{o.get('prev_stop')} -> ₹{o.get('active_stop')} "
+                    f"(LTP ₹{o.get('ltp')}, Peak ₹{o.get('best_opt_ltp')})"
+                )
+            elif st in ("BROKER_SL_PLACED", "BROKER_SL_MODIFIED", "EXIT_FILLED_BY_BROKER_SL"):
+                console.print(
+                    f"  -> {st} | {o.get('symbol')} trig=₹{o.get('active_stop') or o.get('trigger_price') or o.get('price', '-')}"
+                    + (f" #{o['orderid']}" if o.get("orderid") else "")
+                )
+            elif st in ("ENTRY_CANCELLED", "ENTRY_REJECTED", "CANCEL_SUGGESTION"):
+                console.print(
+                    f"  -> {st} ({o.get('reason')}) | {o.get('symbol')} #{o.get('orderid', '-')}"
+                )
+            elif st in ("EXIT_EXECUTED", "EXIT_SUGGESTION", "EXIT_ERROR"):
+                console.print(
+                    f"  -> {st} ({o.get('reason')}) | {o.get('symbol')} qty={o.get('quantity', '-')} "
+                    f"@ LTP ₹{o.get('ltp', '-')} (Gain {o.get('gain_pct', '-')}%, Peak ₹{o.get('best_opt_ltp', '-')})"
+                    + (f" #{o['orderid']}" if o.get("orderid") else "")
+                )
+            else:
+                console.print(
+                    f"  -> {st} | {o.get('symbol') or o.get('action')} "
+                    f"qty={o.get('quantity', '-')} @ ₹{o.get('price', '-')} "
+                    f"(SL ₹{o.get('option_stop', '-')}/TGT ₹{o.get('option_target', '-')})"
+                    + (f" #{o['orderid']}" if o.get("orderid") else "")
+                )
+        if res.errors:
+            console.print(f"  [dim]errors ({len(res.errors)}): {list(res.errors.items())[:3]}[/dim]")
+
+    try:
+        sess.run_loop(max_cycles=limit_cycles, on_cycle=_on_cycle)
+    except KeyboardInterrupt:
+        if not as_json:
+            console.print("\n[yellow]Watcher stopped by user.[/yellow]")
+
+
+@paper_cmd.command("report")
+@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None,
+              help="path to OpenAlgo sandbox.db (default: vendor/openalgo/db/sandbox.db)")
+@click.option("--live-trades", "live_trades_path", type=click.Path(path_type=Path), default=None,
+              help="path to archived live trades JSONL (default: data/cache/live_trades.jsonl)")
+@click.option("--source", type=click.Choice(["auto", "sandbox", "live", "both"]),
+              default="auto", show_default=True,
+              help="evaluate Analyzer sandbox.db, archived live_trades.jsonl, or both")
+@click.option("--sync-live", is_flag=True,
+              help="pull today's OpenAlgo /api/v1/tradebook into live_trades.jsonl before scoring")
+@click.option("--host", default=None)
+@click.option("--api-key", default=None)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+@click.option("--days", type=int, default=None,
+              help="evaluate last N days (omit for all available history)")
+@click.option("--strategy", default="tvlab", show_default=True,
+              help="strategy prefix to group (<prefix>_strong, _weak, _high, _delivery, _swing_opt)")
+@click.option("--all-strategies", is_flag=True,
+              help="include all strategies in sandbox.db regardless of prefix")
+@click.option("--scan-log", "scan_log_path", type=click.Path(path_type=Path),
+              default=DEFAULT_SCAN_LOG, show_default=False,
+              help="optional scan_log.jsonl for per-tier signal approval stats")
+@click.option("--no-scan-log", is_flag=True, help="skip reading scan_log.jsonl")
+@click.option("--all-tiers", is_flag=True,
+              help="include canonical tiers even when they have zero trades")
+@click.option("--json", "as_json", is_flag=True, help="emit machine-readable JSON")
+@_catch_data_error
+def paper_report(db_path, live_trades_path, source, sync_live, host, api_key, env_file,
+                 days, strategy, all_strategies, scan_log_path,
+                 no_scan_log, all_tiers, as_json) -> None:
+    """Compare paper/live performance across all scanners from OpenAlgo history."""
+    import json as _json
+    from .execution.report import (
+        DEFAULT_LIVE_TRADES_PATH,
+        archive_live_trades,
+        build_scanner_report,
+    )
+
+    lt_path = live_trades_path if live_trades_path is not None else DEFAULT_LIVE_TRADES_PATH
+    if sync_live:
+        client = _openalgo_client(host, api_key, strategy, env_file)
+        archive_live_trades(client, archive_path=lt_path, default_strategy=strategy or "tvlab")
+
+    card = build_scanner_report(
+        db_path=db_path,
+        live_trades_path=lt_path,
+        source=source,
+        days=days,
+        strategy_prefix=None if all_strategies else strategy,
+        scan_log_path=None if no_scan_log else scan_log_path,
+        include_empty_tiers=all_tiers,
+    )
+    if as_json:
+        click.echo(_json.dumps(card.to_dict(), indent=2, default=str))
+        return
+
+    win_lbl = f"Last {days}d" if days else "All History"
+    src_lbl = card.totals.get("source") or source
+    console.print(
+        f"\n[bold cyan]TVLAB PAPER SCORECARD[/bold cyan] | Source: {src_lbl} | Window: {win_lbl} | "
+        f"DB: {card.db_path} ({'found' if card.db_exists else 'not created yet'})"
+    )
+    if card.best_scanner:
+        console.print(f"[bold green]Best Scanner[/bold green]: {card.best_scanner}")
+    if getattr(card, "best_exit_mode", None):
+        console.print(f"[bold green]Best Exit Mode (A/B)[/bold green]: {card.best_exit_mode}")
+
+    if card.scanners:
+        t = Table(title="Per-Scanner Comparison (FIFO Realized Trades & Costs)")
+        for col, justify in (
+            ("Tier", "left"), ("ExitMode", "center"), ("Strategy", "left"), ("Orders", "right"), ("RT Trades", "right"),
+            ("Open", "right"), ("W/L", "center"), ("Win%", "right"),
+            ("Gross PnL", "right"), ("Charges", "right"), ("Net PnL", "right"),
+            ("PF", "right"), ("Expectancy", "right"), ("Max DD", "right"),
+        ):
+            t.add_column(col, justify=justify)
+        for s in card.scanners:
+            net_style = "green" if s.net_pnl > 0 else ("red" if s.net_pnl < 0 else "dim")
+            t.add_row(
+                s.tier,
+                s.exit_mode,
+                s.strategy,
+                str(s.orders_total),
+                str(s.round_trips),
+                str(s.open_positions),
+                f"{s.wins}/{s.losses}",
+                f"{s.win_rate_pct:.1f}%" if s.win_rate_pct is not None else "-",
+                f"{s.gross_pnl:+,.2f}",
+                f"{s.charges:,.2f}",
+                f"[{net_style}]{s.net_pnl:+,.2f}[/{net_style}]",
+                f"{s.profit_factor:.2f}" if s.profit_factor is not None else "-",
+                f"{s.expectancy:+,.2f}" if s.expectancy is not None else "-",
+                f"{s.max_drawdown:,.2f}",
+            )
+        console.print(t)
+        tot = card.totals
+        console.print(
+            f"[dim]Totals: orders={tot.get('orders_total', 0)} | round_trips={tot.get('round_trips', 0)} | "
+            f"net_pnl={tot.get('net_pnl', 0.0):+,.2f} | open_db_pos={tot.get('open_positions_db', 0)}[/dim]"
+        )
+    else:
+        console.print(
+            "[yellow]No paper trades/orders recorded yet for this filter. "
+            "Run `tvlab paper scan-trade --tier all --execute` or `tvlab paper watch --tier all --execute`.[/yellow]"
+        )
+
+    ab_rows = [r for r in (getattr(card, "exit_mode_summary", []) or []) if r.get("exit_mode") != "DEFAULT"]
+    if ab_rows:
+        et = Table(title="A/B Exit Mode Comparison (DYNAMIC vs STATIC vs OFF)")
+        for col, justify in (
+            ("Exit Mode", "left"), ("Orders", "right"), ("RT Trades", "right"), ("Open", "right"),
+            ("W/L", "center"), ("Win%", "right"), ("Net PnL", "right"),
+            ("PF", "right"), ("Expectancy", "right"), ("Max DD", "right"),
+        ):
+            et.add_column(col, justify=justify)
+        for r in ab_rows:
+            net_v = float(r.get("net_pnl") or 0.0)
+            nst = "green" if net_v > 0 else ("red" if net_v < 0 else "dim")
+            et.add_row(
+                str(r["exit_mode"]),
+                str(r.get("orders_total", 0)),
+                str(r.get("round_trips", 0)),
+                str(r.get("open_positions", 0)),
+                f"{r.get('wins', 0)}/{r.get('losses', 0)}",
+                f"{r['win_rate_pct']:.1f}%" if r.get("win_rate_pct") is not None else "-",
+                f"[{nst}]{net_v:+,.2f}[/{nst}]",
+                f"{r['profit_factor']:.2f}" if r.get("profit_factor") is not None else "-",
+                f"{r['expectancy']:+,.2f}" if r.get("expectancy") is not None else "-",
+                f"{float(r.get('max_drawdown') or 0.0):,.2f}",
+            )
+        console.print(et)
+
+    if card.scan_log_summary:
+        lt = Table(title="Signal Funnel by Scanner Tier (scan_log.jsonl)")
+        for col, justify in (("Tier", "left"), ("Logged", "right"), ("Approved", "right"), ("Approval%", "right")):
+            lt.add_column(col, justify=justify)
+        for row in card.scan_log_summary:
+            lt.add_row(
+                str(row["tier"]),
+                str(row["signals_logged"]),
+                str(row["signals_approved"]),
+                f"{row['approval_rate_pct']:.1f}%" if row.get("approval_rate_pct") is not None else "-",
+            )
+        console.print(lt)
 
 
 def main() -> None:

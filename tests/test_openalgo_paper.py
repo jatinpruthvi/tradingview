@@ -237,12 +237,12 @@ def test_cli_paper_commands_and_scan_trade(monkeypatch, tmp_path):
     assert r_status.exit_code == 0, r_status.output
     assert json.loads(r_status.output)["analyze_mode"] is True
 
-    r_dry = runner.invoke(cli, ["paper", "scan-trade", "--cached", "--json"])
+    r_dry = runner.invoke(cli, ["paper", "scan-trade", "--cached", "--no-log", "--json"])
     assert r_dry.exit_code == 0, r_dry.output
     assert json.loads(r_dry.output)["orders"][0]["execution_status"] == "DRY_RUN"
     assert len(placed) == 0
 
-    r_exec = runner.invoke(cli, ["paper", "scan-trade", "--cached", "--execute", "--json"])
+    r_exec = runner.invoke(cli, ["paper", "scan-trade", "--cached", "--no-log", "--execute", "--json"])
     assert r_exec.exit_code == 0, r_exec.output
     out_exec = json.loads(r_exec.output)
     assert out_exec["orders"][0]["execution_status"] == "SUBMITTED_ANALYZER"
@@ -250,7 +250,7 @@ def test_cli_paper_commands_and_scan_trade(monkeypatch, tmp_path):
     assert len(placed) == 1
 
     # Second run skips duplicate open position
-    r_dup = runner.invoke(cli, ["paper", "scan-trade", "--cached", "--execute", "--json"])
+    r_dup = runner.invoke(cli, ["paper", "scan-trade", "--cached", "--no-log", "--execute", "--json"])
     assert r_dup.exit_code == 0, r_dup.output
     assert json.loads(r_dup.output)["orders"][0]["execution_status"] == "SKIPPED_DUPLICATE"
 

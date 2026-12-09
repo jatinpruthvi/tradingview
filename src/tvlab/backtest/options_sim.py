@@ -504,6 +504,22 @@ class OptionSimConfig:
     #: stop (``use_underlying_stop`` and a real signal stop); otherwise the premium
     #: stop governs and there is no spot distance to bound.
     enforce_stop_distance_bounds: bool = False
+    #: Dynamic SL/TP controls (all off by default so baseline backtests remain
+    #: unchanged). Once option gain reaches ``breakeven_at_gain_pct``, raise
+    #: active stop to ``entry_opt_px * (1 + breakeven_buffer_pct)``.
+    breakeven_at_gain_pct: float = 0.0
+    breakeven_buffer_pct: float = 0.02
+    #: Once option peak reaches ``trail_after_gain_pct`` (e.g. 0.50 = +50%),
+    #: hang a trailing stop ``trail_drawdown_pct`` below the peak option price.
+    trail_after_gain_pct: float = 0.0
+    trail_drawdown_pct: float = 0.20
+    #: Tighten trailing pullback once peak gain crosses ``trail_tight_after_gain_pct``.
+    trail_tight_after_gain_pct: float = 1.00
+    trail_tight_drawdown_pct: float = 0.15
+    #: Optional partial profit scale-out at ``partial_tp_gain_pct`` (e.g. 0.50);
+    #: sells ``partial_tp_fraction`` of contracts and moves remainder to breakeven.
+    partial_tp_gain_pct: float = 0.0
+    partial_tp_fraction: float = 0.50
 
 
 @dataclass
@@ -587,6 +603,9 @@ def simulate_options(
     theta_pnl = 0.0
     vega_pnl = 0.0
     entry_slip = 0.0
+    best_opt_px = 0.0
+    active_prem_stop = 0.0
+    partial_done = False
 
     def _bump(reason: str) -> None:
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -611,21 +630,50 @@ def simulate_options(
             return cost_calc.sell_cost(proceeds).total
         return proceeds * fee_rate
 
+    def _compute_dynamic_stop(peak_px: float, base_stop: float) -> float:
+        floor = base_stop
+        if entry_opt_px <= 0:
+            return floor
+        gain = (peak_px - entry_opt_px) / entry_opt_px
+        if opt_cfg.breakeven_at_gain_pct > 0 and gain >= opt_cfg.breakeven_at_gain_pct:
+            floor = max(floor, entry_opt_px * (1.0 + opt_cfg.breakeven_buffer_pct))
+        if opt_cfg.trail_after_gain_pct > 0 and gain >= opt_cfg.trail_after_gain_pct:
+            use_tight = (
+                opt_cfg.trail_tight_after_gain_pct > 0
+                and gain >= opt_cfg.trail_tight_after_gain_pct
+            )
+            dd = opt_cfg.trail_tight_drawdown_pct if use_tight else opt_cfg.trail_drawdown_pct
+            floor = max(floor, peak_px * (1.0 - max(0.01, dd)))
+        return floor
+
     def _record_exit(bar_i: int, fill_px: float, reason: str,
                      fair_exit_px: Optional[float] = None,
-                     exit_fee_override: Optional[float] = None) -> None:
-        nonlocal cash, in_pos
-        proceeds = contracts * fill_px
+                     exit_fee_override: Optional[float] = None,
+                     exit_qty: Optional[float] = None) -> None:
+        nonlocal cash, in_pos, contracts, entry_fee
+        nonlocal delta_pnl, gamma_pnl, theta_pnl, vega_pnl, entry_slip
+        qty_out = contracts if exit_qty is None else min(contracts, max(0.0, float(exit_qty)))
+        if qty_out <= 0:
+            return
+        frac = qty_out / max(contracts, 1e-12)
+        in_fee_slice = entry_fee * frac
+        dp_slice = delta_pnl * frac
+        gp_slice = gamma_pnl * frac
+        tp_slice = theta_pnl * frac
+        vp_slice = vega_pnl * frac
+        slip_slice = entry_slip * frac
+
+        proceeds = qty_out * fill_px
         exit_fee = exit_fee_override if exit_fee_override is not None else _sell_fee(proceeds)
         cash += proceeds - exit_fee
-        pnl = proceeds - exit_fee - (contracts * entry_opt_px) - entry_fee
-        risk_budget = max(contracts * entry_opt_px * _stop_pct(), 1e-9)
+        pnl = proceeds - exit_fee - (qty_out * entry_opt_px) - in_fee_slice
+        risk_budget = max(qty_out * entry_opt_px * _stop_pct(), 1e-9)
         exit_slip = (
-            contracts * max(0.0, float(fair_exit_px) - fill_px)
+            qty_out * max(0.0, float(fair_exit_px) - fill_px)
             if fair_exit_px is not None else 0.0
         )
-        cost_drag = -(entry_slip + exit_slip + entry_fee + exit_fee)
-        residual_pnl = pnl - (delta_pnl + gamma_pnl + theta_pnl + vega_pnl + cost_drag)
+        cost_drag = -(slip_slice + exit_slip + in_fee_slice + exit_fee)
+        residual_pnl = pnl - (dp_slice + gp_slice + tp_slice + vp_slice + cost_drag)
         trades.append({
             "symbol": symbol,
             "side": side,
@@ -641,24 +689,36 @@ def simulate_options(
             "prev_delivery_pct": entry_deliv,
             "entry_price": entry_opt_px,
             "exit_price": fill_px,
-            "units": contracts,
-            "notional": contracts * entry_opt_px,
+            "units": qty_out,
+            "notional": qty_out * entry_opt_px,
             "pnl": pnl,
-            "fees": entry_fee + exit_fee,
+            "fees": in_fee_slice + exit_fee,
             "r_multiple": pnl / risk_budget,
             "bars_held": bar_i - entry_i,
             "exit_reason": reason,
             "equity_at_entry": entry_eq,
             "size_mult": entry_size_mult,
-            "delta_pnl": delta_pnl,
-            "gamma_pnl": gamma_pnl,
-            "theta_pnl": theta_pnl,
-            "vega_pnl": vega_pnl,
+            "delta_pnl": dp_slice,
+            "gamma_pnl": gp_slice,
+            "theta_pnl": tp_slice,
+            "vega_pnl": vp_slice,
             "cost_drag": cost_drag,
             "residual_pnl": residual_pnl,
         })
-        in_pos = False
-        eq_arr[bar_i] = cash
+        if exit_qty is None or qty_out >= contracts - 1e-9:
+            contracts = 0.0
+            in_pos = False
+            eq_arr[bar_i] = cash
+        else:
+            rem_frac = 1.0 - frac
+            contracts -= qty_out
+            entry_fee *= rem_frac
+            delta_pnl *= rem_frac
+            gamma_pnl *= rem_frac
+            theta_pnl *= rem_frac
+            vega_pnl *= rem_frac
+            entry_slip *= rem_frac
+            eq_arr[bar_i] = cash + contracts * fair_exit_px if fair_exit_px is not None else cash
 
     for i in range(n):
         if in_pos:
@@ -670,9 +730,17 @@ def simulate_options(
             exit_opt: Optional[float] = None
             reason = ""
 
-            prem_stop_px = entry_opt_px * (1.0 - _stop_pct())
+            base_prem_stop_px = entry_opt_px * (1.0 - _stop_pct())
+            prem_stop_px = max(base_prem_stop_px, active_prem_stop)
             prem_tgt_px = (entry_opt_px * opt_cfg.premium_target_mult
                            if opt_cfg.premium_target_mult is not None else np.inf)
+
+            def _stop_reason_label(default_lbl: str) -> str:
+                if prem_stop_px > entry_opt_px * (1.0 + opt_cfg.breakeven_buffer_pct) + 1e-6:
+                    return "trailing_stop"
+                if prem_stop_px > base_prem_stop_px + 1e-6:
+                    return "breakeven_stop"
+                return default_lbl
 
             # 1. Gap at open through underlying stop or premium stop
             open_opt, _, _ = _position_px(o[i], strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
@@ -680,14 +748,16 @@ def simulate_options(
                 if (side > 0 and o[i] <= und_stop) or (side < 0 and o[i] >= und_stop):
                     exit_opt, reason = open_opt, "underlying_stop_gap"
             if exit_opt is None and open_opt <= prem_stop_px:
-                exit_opt, reason = open_opt, "premium_stop_gap"
+                exit_opt, reason = open_opt, _stop_reason_label("premium_stop_gap")
 
             # 2. Intrabar worst-case touch (adverse spot extreme)
+            best_opt_bar = float(mark_px)
             if exit_opt is None:
                 worst_spot = l[i] if side > 0 else h[i]
                 best_spot = h[i] if side > 0 else l[i]
                 worst_opt, _, _ = _position_px(worst_spot, strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
                 best_opt, _, _ = _position_px(best_spot, strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)
+                best_opt_bar = float(best_opt)
 
                 hit_und = (
                     opt_cfg.use_underlying_stop and np.isfinite(und_stop)
@@ -707,9 +777,33 @@ def simulate_options(
                     exit_opt = prem_stop_px
                     if opt_cfg.premium_stop_fill == "worst":
                         exit_opt = min(prem_stop_px, float(worst_opt))
-                    reason = "premium_stop"
-                elif hit_prem_tgt:
-                    exit_opt, reason = prem_tgt_px, "premium_target"
+                    reason = _stop_reason_label("premium_stop")
+                else:
+                    # Optional partial scale-out before hard full target
+                    if (
+                        not partial_done
+                        and opt_cfg.partial_tp_gain_pct > 0
+                        and opt_cfg.partial_tp_fraction > 0
+                    ):
+                        part_px = entry_opt_px * (1.0 + opt_cfg.partial_tp_gain_pct)
+                        if best_opt >= part_px and (not np.isfinite(prem_tgt_px) or part_px < prem_tgt_px):
+                            if use_lots:
+                                part_lots = int(math.floor((contracts / lot_step) * opt_cfg.partial_tp_fraction))
+                                qty_part = float(part_lots * lot_step)
+                                can_split = part_lots >= 1 and (contracts - qty_part) >= lot_step
+                            else:
+                                qty_part = contracts * opt_cfg.partial_tp_fraction
+                                can_split = 0.0 < qty_part < contracts
+                            if can_split:
+                                _record_exit(i, float(part_px), "partial_target",
+                                             fair_exit_px=float(part_px), exit_qty=qty_part)
+                                partial_done = True
+                                active_prem_stop = max(
+                                    active_prem_stop,
+                                    entry_opt_px * (1.0 + opt_cfg.breakeven_buffer_pct),
+                                )
+                    if hit_prem_tgt:
+                        exit_opt, reason = prem_tgt_px, "premium_target"
 
             # 3. Session exit, asymmetric losing/vol time stop, or full time stop
             if exit_opt is None and exit_sig[i] > 0:
@@ -777,6 +871,13 @@ def simulate_options(
                         ex_fee = contracts * (exit_long_fair + exit_short_fair) * fee_rate
                     _record_exit(i, fill_px, reason, fair_exit_px=float(exit_opt),
                                  exit_fee_override=ex_fee)
+            else:
+                best_opt_px = max(best_opt_px, best_opt_bar, float(mark_px))
+                active_prem_stop = max(
+                    active_prem_stop,
+                    _compute_dynamic_stop(best_opt_px, base_prem_stop_px),
+                )
+                eq_arr[i] = cash + contracts * mark_px
         else:
             eq_arr[i] = cash
 
@@ -949,6 +1050,9 @@ def simulate_options(
                 theta_pnl = 0.0
                 vega_pnl = 0.0
                 entry_slip = qty * (fill_in - fair_opt)
+                best_opt_px = fill_in
+                active_prem_stop = fill_in * (1.0 - _stop_pct())
+                partial_done = False
 
     if in_pos:
         t_rem = _remaining_t(n - 1)

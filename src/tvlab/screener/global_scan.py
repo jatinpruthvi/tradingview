@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pandas as pd
 
+from ..backtest.option_costs import resolve_lot_size
 from ..config import AppConfig
 from ..data.fundamentals import FundamentalSnapshot
 from ..data.nse import IST
@@ -78,6 +80,143 @@ class _CachedChainHttp:
         return getattr(self._inner, name)
 
 
+class _SharedNseSource:
+    """Thread-safe in-memory wrapper over ``NseSource`` for single-pass global scans."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._mw_cache: Dict[str, Any] = {}
+        self._indices_cache: Optional[Any] = None
+        self._holidays_cache: Optional[Any] = None
+        self._symbols_cache: Optional[List[str]] = None
+
+    def market_watch(self, index: Optional[str] = None) -> List[Dict[str, Any]]:
+        key = str(index or "")
+        with self._lock:
+            if key in self._mw_cache:
+                return list(self._mw_cache[key])
+        val = self._inner.market_watch(index)
+        with self._lock:
+            self._mw_cache[key] = list(val or [])
+        return list(val or [])
+
+    def indices(self) -> Any:
+        with self._lock:
+            if self._indices_cache is not None:
+                return self._indices_cache
+        val = self._inner.indices()
+        with self._lock:
+            self._indices_cache = val
+        return val
+
+    def trading_holidays(self) -> Any:
+        with self._lock:
+            if self._holidays_cache is not None:
+                return set(self._holidays_cache)
+        val = self._inner.trading_holidays()
+        with self._lock:
+            self._holidays_cache = set(val)
+        return set(val)
+
+    def list_symbols(self) -> List[str]:
+        with self._lock:
+            if self._symbols_cache is not None:
+                return list(self._symbols_cache)
+        val = self._inner.list_symbols()
+        with self._lock:
+            self._symbols_cache = list(val)
+        return list(val)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _SharedBarStore:
+    """Thread-safe in-memory OHLCV + NseSource cache shared across all scanners in one global pass.
+
+    Eliminates redundant Yahoo ``5m``/``1d`` and NSE ``market_watch`` calls when
+    bifurcating results across STRONG, WEAK, HIGH, DELIVERY, SWING_OPT and Sector RS.
+    """
+
+    def __init__(self, inner: Any, shared_nse: Optional[_SharedNseSource] = None) -> None:
+        self._inner = inner
+        self._shared_nse = shared_nse
+        self._lock = threading.Lock()
+        self._bars: Dict[Tuple[str, str, str, str, str], pd.DataFrame] = {}
+
+    def ohlcv(
+        self,
+        symbol: str,
+        timeframe: str = "1d",
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        limit: Optional[int] = None,
+        use_cache: bool = False,
+        source: Optional[str] = None,
+    ) -> pd.DataFrame:
+        norm_sym = str(symbol).strip().upper()
+        if norm_sym.endswith(".NS"):
+            norm_sym = norm_sym[:-3]
+        key = (norm_sym, str(timeframe), str(start or ""), str(end or ""), str(limit or ""))
+        full_key = (norm_sym, str(timeframe), "", "", "")
+        with self._lock:
+            if key in self._bars:
+                return self._bars[key]
+            # Slice full cached series (e.g. 365d default) when a sub-window is asked
+            if (start or end) and not limit and full_key in self._bars:
+                base = self._bars[full_key]
+                if not base.empty and isinstance(base.index, pd.DatetimeIndex):
+                    sliced = base
+                    if start:
+                        st_ts = pd.Timestamp(start)
+                        if sliced.index.tz is not None and st_ts.tzinfo is None:
+                            st_ts = st_ts.tz_localize(sliced.index.tz)
+                        elif sliced.index.tz is None and st_ts.tzinfo is not None:
+                            st_ts = st_ts.tz_localize(None)
+                        sliced = sliced[sliced.index >= st_ts]
+                    if end:
+                        en_ts = pd.Timestamp(end)
+                        if sliced.index.tz is not None and en_ts.tzinfo is None:
+                            en_ts = en_ts.tz_localize(sliced.index.tz)
+                        elif sliced.index.tz is None and en_ts.tzinfo is not None:
+                            en_ts = en_ts.tz_localize(None)
+                        sliced = sliced[sliced.index <= en_ts]
+                    if not sliced.empty:
+                        return sliced
+
+        kw: Dict[str, Any] = {"use_cache": use_cache}
+        if start is not None:
+            kw["start"] = start
+        if end is not None:
+            kw["end"] = end
+        if limit is not None:
+            kw["limit"] = limit
+        if source is not None:
+            kw["source"] = source
+        df = self._inner.ohlcv(symbol, timeframe, **kw)
+        if df is not None and not df.empty:
+            with self._lock:
+                self._bars[key] = df
+        return df
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "source":
+            raw_source = getattr(self._inner, "source")
+
+            def _wrapped_source(src_name: Optional[str] = None) -> Any:
+                src_obj = raw_source(src_name)
+                if src_name == "nse" and self._shared_nse is None:
+                    self._shared_nse = _SharedNseSource(src_obj)
+                    return self._shared_nse
+                if src_name == "nse" and self._shared_nse is not None:
+                    return self._shared_nse
+                return src_obj
+
+            return _wrapped_source
+        return getattr(self._inner, name)
+
+
 @dataclass(frozen=True)
 class SwingOptionOverlay:
     """Monthly F&O option quote attached to a 1W-1M delivery ``* PICK`` when available."""
@@ -100,6 +239,7 @@ class SwingOptionOverlay:
     oi_pcr: Optional[float] = None
     vol_pcr: Optional[float] = None
     wall_flow: Optional[str] = None
+    lot_size: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -222,6 +362,7 @@ def _build_swing_option_overlays(
                 oi_pcr=ltp.get("oi_pcr"),
                 vol_pcr=ltp.get("vol_pcr"),
                 wall_flow=_derive_wall_flow(1, ltp),
+                lot_size=resolve_lot_size(sym, rec, opt),
             ))
         except Exception as exc:  # noqa: BLE001
             log.debug("%s swing-option overlay skipped (%s)", sym, exc)
@@ -383,9 +524,17 @@ def run_global_scan(
     """Execute all live tvlab scanners once and return a unified :class:`GlobalScanReport`."""
     now = now_ist or datetime.now(IST)
     today = now.date()
-    st = store or DataStore(cfg_intraday)
+    raw_st = store or DataStore(cfg_intraday)
+    shared_nse: Any = _SharedNseSource(nse_source) if nse_source is not None else None
+    st: Any = _SharedBarStore(raw_st, shared_nse=shared_nse)
     raw_http = http or ChainHttp()
     cached_http: Any = _CachedChainHttp(raw_http)
+    eff_nse = shared_nse
+    if eff_nse is None and hasattr(st, "source"):
+        try:
+            eff_nse = st.source("nse")
+        except Exception:  # noqa: BLE001
+            eff_nse = None
     errors: Dict[str, str] = {}
     idx_list = tuple(index_symbols) if index_symbols is not None else DEFAULT_INDEX_SCAN_SYMBOLS
 
@@ -414,7 +563,7 @@ def run_global_scan(
         [str(s).replace(".NS", "").upper() for s in option_symbols]
         if option_symbols
         else (select_active_fo_symbols(
-            cfg_intraday, top_n=top_fo, store=st, nse_source=nse_source, indices=idx_list,
+            cfg_intraday, top_n=top_fo, store=st, nse_source=eff_nse, indices=idx_list,
         ) if not use_cache else None)
     )
 
@@ -424,14 +573,8 @@ def run_global_scan(
         try:
             from .sector import build_symbol_sector_context  # noqa: PLC0415
 
-            nse_src = nse_source
-            if nse_src is None and hasattr(st, "source"):
-                try:
-                    nse_src = st.source("nse")
-                except Exception:  # noqa: BLE001
-                    nse_src = None
             sector_ctx, sector_table = build_symbol_sector_context(
-                opt_syms or (), st, nse_source=nse_src, use_cache=use_cache,
+                opt_syms or (), st, nse_source=eff_nse, use_cache=use_cache,
             )
         except Exception as exc:  # noqa: BLE001
             log.debug("global scan sector RS skipped (%s)", exc)
@@ -447,7 +590,7 @@ def run_global_scan(
                 include_news=include_news,
             ),
             use_cache=use_cache, signal_engine="both", top_fo=0 if opt_syms else top_fo,
-            nse_source=nse_source, index_net_writer_bias=nifty_writer_bias,
+            nse_source=eff_nse, index_net_writer_bias=nifty_writer_bias,
             sector_context=sector_ctx or None,
         )
         for k, v in err_s.items():
@@ -456,7 +599,7 @@ def run_global_scan(
         errors["options_strong"] = f"{type(exc).__name__}: {exc}"
 
     try:
-        # Reuse warm DataStore & cached ChainHttp from Pass 1 so Pass 2 is near-instant
+        # Reuse warm _SharedBarStore & _CachedChainHttp from Pass 1 so Pass 2 makes 0 extra API calls
         weak_rows, _ = scan_live_options(
             cfg_intraday, opt_syms, store=st, http=cached_http,
             rules=OptionFilterConfig.weak(
@@ -466,7 +609,7 @@ def run_global_scan(
             ),
             use_cache=True if not use_cache and strong_rows else use_cache,
             signal_engine="both", top_fo=0 if opt_syms else top_fo,
-            nse_source=nse_source, index_net_writer_bias=nifty_writer_bias,
+            nse_source=eff_nse, index_net_writer_bias=nifty_writer_bias,
             sector_context=sector_ctx or None,
         )
     except Exception as exc:  # noqa: BLE001
@@ -491,7 +634,7 @@ def run_global_scan(
     if include_high:
         try:
             eff_high_syms = high_symbols
-            if eff_high_syms is None and option_symbols and (nse_source is None and not hasattr(st, "source")):
+            if eff_high_syms is None and option_symbols and (eff_nse is None and not hasattr(st, "source")):
                 eff_high_syms = [s for s in opt_syms if s not in INDEX_YF_MAP] if opt_syms else None
             high_all, err_h = scan_high_momentum(
                 cfg_intraday,
@@ -507,7 +650,7 @@ def run_global_scan(
                 today=today,
                 now_ist=now,
                 use_cache=use_cache,
-                nse_source=nse_source,
+                nse_source=eff_nse,
                 sector_context=sector_ctx or None,
             )
             high_approved = [r for r in high_all if r.approved]
@@ -531,7 +674,7 @@ def run_global_scan(
             cfg_delivery, delivery_symbols, store=st, use_cache=use_cache,
             watchlist_path=watchlist_path, refresh_weekly=refresh_weekly,
             watchlist_cfg=DeliveryWatchlistConfig(), scan_cfg=scfg,
-            nse_source=nse_source, fundamentals_fetcher=fundamentals_fetcher,
+            nse_source=eff_nse, fundamentals_fetcher=fundamentals_fetcher,
             now_ist=now, include_live_bar=include_live_bar,
             include_sector_rs=include_sector_rs,
             include_news=include_news,
