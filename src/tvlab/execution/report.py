@@ -128,6 +128,29 @@ def load_live_trade_archive(archive_path: Optional[str | Path] = None) -> List[D
     return rows
 
 
+def load_historical_trades_for_attribution(
+    *,
+    db_path: Optional[str | Path] = None,
+    live_trades_path: Optional[str | Path] = None,
+) -> List[Dict[str, Any]]:
+    """Read local Sandbox + archived Live fills for prior-day ``NRML``/``CNC`` attribution."""
+    out: List[Dict[str, Any]] = []
+    resolved_db = Path(db_path) if db_path is not None else resolve_default_sandbox_db()
+    if resolved_db.exists():
+        try:
+            trades, _, _ = _read_sqlite_tables(resolved_db)
+            out.extend(trades)
+        except Exception:  # noqa: BLE001
+            pass
+    lt_path = Path(live_trades_path) if live_trades_path is not None else resolve_default_live_trades_path()
+    if lt_path.exists():
+        try:
+            out.extend(load_live_trade_archive(lt_path))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 def archive_live_trades(
     client: Any,
     *,

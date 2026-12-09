@@ -4395,24 +4395,34 @@ def paper_close_all(strategy, all_tiers, force, exit_state_path, enable_analyzer
                 mgr.reset()
 
     already_closed = {
-        (str(e.get("symbol") or "").upper(), str(e.get("exchange") or "").upper())
+        (
+            str(e.get("strategy") or "").strip().lower(),
+            str(e.get("symbol") or "").upper(),
+            str(e.get("exchange") or "").upper(),
+        )
         for e in tagged_closed
-        if e.get("symbol")
+        if e.get("symbol") and e.get("strategy")
     }
+    from .execution.report import load_historical_trades_for_attribution
+
+    hist_trades = load_historical_trades_for_attribution()
     if strategy:
         scoped = client.close_strategy_positions(
             strategy=strategy, auto_enable_analyzer=enable_analyzer,
-            exclude_symbols=already_closed,
+            exclude_positions=already_closed,
+            historical_trades=hist_trades,
         )
     elif all_tiers:
         scoped = client.close_strategy_positions(
             strategy_prefix=base, auto_enable_analyzer=enable_analyzer,
-            exclude_symbols=already_closed,
+            exclude_positions=already_closed,
+            historical_trades=hist_trades,
         )
     else:
         scoped = client.close_strategy_positions(
             strategy=base, auto_enable_analyzer=enable_analyzer,
-            exclude_symbols=already_closed,
+            exclude_positions=already_closed,
+            historical_trades=hist_trades,
         )
 
     summary: Dict[str, Any] = {
@@ -4426,10 +4436,10 @@ def paper_close_all(strategy, all_tiers, force, exit_state_path, enable_analyzer
         summary["global_squareoff"] = client.close_position(
             strategy=strategy, auto_enable_analyzer=enable_analyzer,
         )
-    elif scoped["unattributed"]:
+    elif scoped.get("truly_unattributed", scoped["unattributed"]):
         console.print(
             "[yellow]Left "
-            f"{scoped['unattributed']} unit(s) open that could not be attributed to a strategy. "
+            f"{scoped.get('truly_unattributed', scoped['unattributed'])} unit(s) open that could not be attributed to a strategy. "
             "Re-run with --force to square off the entire OpenAlgo account.[/yellow]"
         )
     console.print(f"[bold green]Closed paper positions[/bold green]: {summary}")

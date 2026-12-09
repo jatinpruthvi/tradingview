@@ -430,24 +430,29 @@ class PaperWatchSession:
                         )
                     except Exception as exc:  # noqa: BLE001
                         errors["eod_close:global"] = f"{type(exc).__name__}: {exc}"
-                elif not eod_orders:
+                else:
                     already_closed = {
-                        (str(o.get("symbol") or "").upper(), str(o.get("exchange") or "").upper())
+                        (
+                            str(o.get("strategy") or "").strip().lower(),
+                            str(o.get("symbol") or "").upper(),
+                            str(o.get("exchange") or "").upper(),
+                        )
                         for o in tagged_eod
-                        if o.get("symbol")
+                        if o.get("symbol") and o.get("strategy")
                     }
                     try:
                         scoped = self.client.close_strategy_positions(
                             strategy_prefix=base_strategy,
                             product=self.wcfg.product,
                             auto_enable_analyzer=self.wcfg.enable_analyzer,
-                            exclude_symbols=already_closed,
+                            exclude_positions=already_closed,
                         )
                         eod_orders.extend(scoped["executed"])
                         errors.update(scoped["errors"])
-                        if scoped["unattributed"]:
+                        left_no_tag = scoped.get("truly_unattributed", scoped["unattributed"])
+                        if left_no_tag:
                             errors["eod_close_unattributed"] = (
-                                f"{scoped['unattributed']} unit(s) left open: no strategy tag "
+                                f"{left_no_tag} unit(s) left open: no strategy tag "
                                 "attributed them (use --force-global-close to flatten the account)"
                             )
                     except Exception as exc:  # noqa: BLE001

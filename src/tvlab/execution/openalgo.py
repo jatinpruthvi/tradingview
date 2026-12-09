@@ -561,19 +561,25 @@ class OpenAlgoClient:
         strategy: Optional[str] = None,
         strategy_prefix: Optional[str] = None,
         product: Optional[str] = None,
+        historical_trades: Optional[Iterable[Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Attribute open positions to strategies without closing anything.
 
         OpenAlgo's positionbook rows carry no strategy, so fills from the
-        tradebook (falling back to filled orderbook rows) are netted per
-        ``(strategy, symbol, exchange, product)`` and then capped by the quantity
-        actually open in the positionbook.
+        tradebook (falling back to filled orderbook rows, and optional
+        ``historical_trades`` for prior-day ``NRML``/``CNC`` carryovers) are
+        netted per ``(strategy, symbol, exchange, product)`` and then capped by
+        the quantity actually open in the positionbook.
 
-        Returns ``{"positions": [...], "unattributed": <units>}``. Units that no
-        traded strategy accounts for are reported, never assumed.
+        Returns ``{"positions": [...], "unattributed": <units>, "other_strategies": <units>}``.
+        Units belonging to other strategies outside the requested filter are
+        accounted separately and never misreported as unattributed.
         """
         positions = self.positionbook()
         available = _open_position_quantities(positions, product=product)
+        if not available:
+            return {"positions": [], "unattributed": 0, "other_strategies": 0}
+
         try:
             trades = self.tradebook()
         except OpenAlgoError:
@@ -586,17 +592,34 @@ class OpenAlgoClient:
                 ob = {}
             nets = _net_strategy_quantities(ob.get("orders") or [], orderbook=True)
 
-        prefix = (strategy_prefix or "").strip()
-        exact = (strategy or "").strip()
+        # Supplement carryover positions (e.g. yesterday's NRML/CNC) with historical fills
+        # only for contract keys that have no net fills in today's tradebook/orderbook.
+        if historical_trades is not None:
+            today_keys = {(sym, exch, row_prod) for (_s, sym, exch, row_prod) in nets}
+            hist_nets = _net_strategy_quantities(historical_trades)
+            for nk, nq in hist_nets.items():
+                if (nk[1], nk[2], nk[3]) not in today_keys:
+                    nets[nk] = nq
+
+        prefix = (strategy_prefix or "").strip().lower()
+        exact = (strategy or "").strip().lower()
         prod = (product or "").strip().upper()
+
+        def _matches_filter(strat_name: str, row_prod: str) -> bool:
+            if prod and row_prod != prod:
+                return False
+            tag = strat_name.lower()
+            if exact and tag != exact and not tag.startswith(exact + "__"):
+                return False
+            if prefix and not (tag == prefix or tag.startswith(prefix + "_")):
+                return False
+            return True
+
         plan: List[Dict[str, Any]] = []
+        other_units = 0.0
+        # 1. Allocate open positionbook units to requested matching strategies
         for (strat, symbol, exchange, row_product), net_qty in sorted(nets.items()):
-            tag = strat.lower()
-            if exact and tag != exact.lower() and not tag.startswith(exact.lower() + "__"):
-                continue
-            if prefix and not (strat.lower() == prefix.lower() or strat.lower().startswith(prefix.lower() + "_")):
-                continue
-            if prod and row_product != prod:
+            if not _matches_filter(strat, row_product):
                 continue
             key = (symbol, exchange, row_product)
             avail = available.get(key, 0.0)
@@ -614,7 +637,28 @@ class OpenAlgoClient:
             )
             available[key] = max(0.0, avail - qty)
 
-        return {"positions": plan, "unattributed": int(round(sum(available.values())))}
+        # Total open units NOT covered by the requested filter (legacy caller contract)
+        remaining_after_filter = int(round(sum(available.values())))
+
+        # 2. Subtract known open positions held by *other* strategies to distinguish
+        # genuinely unattributed/manual units from positions owned by other strategies.
+        truly_avail = dict(available)
+        for (strat, symbol, exchange, row_product), net_qty in sorted(nets.items()):
+            if _matches_filter(strat, row_product):
+                continue
+            key = (symbol, exchange, row_product)
+            avail = truly_avail.get(key, 0.0)
+            taken = min(round(net_qty), round(avail))
+            if taken > 0:
+                other_units += taken
+                truly_avail[key] = max(0.0, avail - taken)
+
+        return {
+            "positions": plan,
+            "unattributed": remaining_after_filter,
+            "other_strategies": int(round(other_units)),
+            "truly_unattributed": int(round(sum(truly_avail.values()))),
+        }
 
     def close_strategy_positions(
         self,
@@ -624,6 +668,8 @@ class OpenAlgoClient:
         product: Optional[str] = None,
         auto_enable_analyzer: bool = False,
         exclude_symbols: Optional[Iterable[Tuple[str, str]]] = None,
+        exclude_positions: Optional[Iterable[Tuple[str, str, str]]] = None,
+        historical_trades: Optional[Iterable[Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Square off only positions attributable to the requested strategies.
 
@@ -633,17 +679,26 @@ class OpenAlgoClient:
         and returned in ``errors`` instead of aborting the remaining exits.
         """
         plan = self.strategy_open_positions(
-            strategy=strategy, strategy_prefix=strategy_prefix, product=product,
+            strategy=strategy,
+            strategy_prefix=strategy_prefix,
+            product=product,
+            historical_trades=historical_trades,
         )
         from .report import strategy_to_tier
 
-        excluded = {(str(s).upper(), str(e).upper()) for s, e in (exclude_symbols or ())}
+        excluded_syms = {(str(s).upper(), str(e).upper()) for s, e in (exclude_symbols or ())}
+        excluded_pos = {
+            (str(st).strip().lower(), str(s).upper(), str(e).upper())
+            for st, s, e in (exclude_positions or ())
+        }
         executed: List[Dict[str, Any]] = []
         errors: Dict[str, str] = {}
         unattributed = plan["unattributed"]
         for row in plan["positions"]:
-            sym_key = (str(row["symbol"]).upper(), str(row["exchange"]).upper())
-            if sym_key in excluded:
+            sym_up = str(row["symbol"]).upper()
+            exch_up = str(row["exchange"]).upper()
+            strat_low = str(row["strategy"]).strip().lower()
+            if (sym_up, exch_up) in excluded_syms or (strat_low, sym_up, exch_up) in excluded_pos:
                 # Already exited as a tracked position; do not double-sell or
                 # report it as unattributed residue.
                 continue
@@ -679,6 +734,8 @@ class OpenAlgoClient:
             "executed": executed,
             "errors": errors,
             "unattributed": unattributed,
+            "other_strategies": plan.get("other_strategies", 0),
+            "truly_unattributed": plan.get("truly_unattributed", unattributed),
         }
 
 

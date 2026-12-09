@@ -519,3 +519,118 @@ def test_close_all_uses_exit_state_scan_trade_logs_and_live_tradebook_archive(tm
     assert "Source: live" in res_rep.output
     assert "DYNAMIC" in res_rep.output
 
+
+def test_watch_eod_sweeps_untracked_and_other_ab_arms_without_other_bot_noise():
+    placed = []
+
+    def poster(url, payload, timeout):
+        if url.endswith("/analyzer"):
+            return {"status": "success", "data": {"analyze_mode": True}}
+        if url.endswith("/positionbook"):
+            return {
+                "status": "success",
+                "data": [
+                    {"symbol": "SBIN29DEC26800CE", "exchange": "NFO", "product": "MIS", "quantity": 1500},
+                    {"symbol": "INFY29DEC261600CE", "exchange": "NFO", "product": "MIS", "quantity": 400},
+                    {"symbol": "TCS29DEC264000CE", "exchange": "NFO", "product": "MIS", "quantity": 150},
+                ],
+            }
+        if url.endswith("/tradebook"):
+            return {
+                "status": "success",
+                "data": [
+                    # Sibling A/B arms sharing SBIN29DEC26800CE (750 tracked dynamic + 750 untracked static)
+                    {"strategy": "tvlab_weak__dynamic", "symbol": "SBIN29DEC26800CE", "exchange": "NFO",
+                     "product": "MIS", "action": "BUY", "quantity": 750},
+                    {"strategy": "tvlab_weak__static", "symbol": "SBIN29DEC26800CE", "exchange": "NFO",
+                     "product": "MIS", "action": "BUY", "quantity": 750},
+                    # Untracked tvlab_strong position on INFY
+                    {"strategy": "tvlab_strong", "symbol": "INFY29DEC261600CE", "exchange": "NFO",
+                     "product": "MIS", "action": "BUY", "quantity": 400},
+                    # Unrelated bot strategy on TCS (must NOT be exited and must NOT flag unattributed)
+                    {"strategy": "other_bot", "symbol": "TCS29DEC264000CE", "exchange": "NFO",
+                     "product": "MIS", "action": "BUY", "quantity": 150},
+                ],
+            }
+        if url.endswith("/placeorder"):
+            placed.append(payload)
+            return {"status": "success", "orderid": f"EOD-{len(placed)}"}
+        if url.endswith("/closeposition"):
+            raise AssertionError("global closeposition must not run when force_global_squareoff=False")
+        raise AssertionError(url)
+
+    class FakeNse:
+        def trading_holidays(self):
+            return []
+
+    client = OpenAlgoClient(OpenAlgoConfig(api_key="k", strategy="tvlab"), poster=poster)
+    sess = PaperWatchSession(
+        load_config("indian_equities", "intraday"),
+        WatchConfig(auto_execute=True, product="MIS", include_sector_rs=False),
+        client=client,
+        symbols=[],
+        nse_source=FakeNse(),
+        now_fn=lambda: datetime(2026, 12, 9, 15, 16, tzinfo=IST),
+    )
+    # Only tvlab_weak__dynamic is tracked in exit_manager
+    sess.exit_manager.register_order(
+        OpenAlgoOrderRequest(
+            symbol="SBIN29DEC26800CE", exchange="NFO", action="BUY", quantity=750,
+            price=40.0, product="MIS", strategy="tvlab_weak__dynamic", underlying="SBIN",
+        ),
+        opened_at=datetime(2026, 12, 9, 10, 0, tzinfo=IST),
+    )
+
+    res = sess.run_once()
+    assert res.state == "EOD_CLOSED"
+    assert res.errors == {}
+    closed_pairs = sorted((p["strategy"], p["symbol"], p["quantity"]) for p in placed)
+    assert closed_pairs == [
+        ("tvlab_strong", "INFY29DEC261600CE", 400),
+        ("tvlab_weak__dynamic", "SBIN29DEC26800CE", 750),
+        ("tvlab_weak__static", "SBIN29DEC26800CE", 750),
+    ]
+
+
+def test_strategy_open_positions_unattributed_excludes_other_strategies_and_supports_historical_nrml():
+    placed = []
+
+    def poster(url, payload, timeout):
+        if url.endswith("/analyzer"):
+            return {"status": "success", "data": {"analyze_mode": True}}
+        if url.endswith("/positionbook"):
+            return {
+                "status": "success",
+                "data": [
+                    {"symbol": "TRENT29DEC265000CE", "exchange": "NFO", "product": "NRML", "quantity": 100},
+                    {"symbol": "RELIANCE", "exchange": "NSE", "product": "CNC", "quantity": 50},
+                ],
+            }
+        if url.endswith("/tradebook"):
+            # Today has no fills for TRENT (opened yesterday), only RELIANCE bought by external_algo
+            return {
+                "status": "success",
+                "data": [
+                    {"strategy": "external_algo", "symbol": "RELIANCE", "exchange": "NSE",
+                     "product": "CNC", "action": "BUY", "quantity": 50},
+                ],
+            }
+        if url.endswith("/placeorder"):
+            placed.append(payload)
+            return {"status": "success", "orderid": "NRML-1"}
+        raise AssertionError(url)
+
+    hist = [
+        {"strategy": "tvlab_swing_opt", "symbol": "TRENT29DEC265000CE", "exchange": "NFO",
+         "product": "NRML", "action": "BUY", "quantity": 100},
+    ]
+    client = OpenAlgoClient(OpenAlgoConfig(api_key="k", strategy="tvlab"), poster=poster)
+    out = client.close_strategy_positions(strategy_prefix="tvlab", historical_trades=hist)
+    assert out["truly_unattributed"] == 0
+    assert out["other_strategies"] == 50
+    assert [(p["strategy"], p["symbol"], p["quantity"]) for p in out["executed"]] == [
+        ("tvlab_swing_opt", "TRENT29DEC265000CE", 100),
+    ]
+    assert placed[0]["strategy"] == "tvlab_swing_opt"
+
+
