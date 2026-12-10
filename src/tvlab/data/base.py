@@ -189,13 +189,20 @@ def resample(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
 def align_to_execution(bias_df: pd.DataFrame, exec_df: pd.DataFrame) -> pd.DataFrame:
     """Project a higher-timeframe frame onto the execution index without lookahead.
 
-    A bias bar closing at 00:00 on day D is only knowable to execution bars
-    stamped >= that close. ``ffill`` after ``reindex`` gives exactly that: each
-    execution bar sees the most recent *completed* bias bar.
+    A bias bar stamped ``T`` covers ``[T, T + period)`` and is only complete at
+    ``T + period``. The frame is therefore shifted by one bias bar *before* it is
+    forward-filled onto the execution index, so each execution bar sees the most
+    recent **completed** bias bar. Filling first and shifting later (or not at
+    all) is the classic multi-timeframe leak: it hands the in-progress bar's
+    open/high/low/close to every execution bar inside that same period.
+
+    This mirrors :func:`align_indicator`, which shifts an indicator series the
+    same way. Prefer ``align_indicator`` for indicators computed on native HTF
+    bars; use this only when the raw OHLC of the completed bar is what you need.
     """
-    rebased = bias_df[["open", "high", "low", "close", "volume"]].reindex(
-        exec_df.index.union(bias_df.index)
-    )
+    cols = ["open", "high", "low", "close", "volume"]
+    shifted = bias_df[cols].shift(1)
+    rebased = shifted.reindex(exec_df.index.union(shifted.index))
     filled = rebased.ffill().reindex(exec_df.index)
     return filled
 

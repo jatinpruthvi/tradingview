@@ -351,6 +351,10 @@ def rank(rows: Sequence[ScanRow], live_only: bool = True,
                 # A signal with no usable stop still has a ratio. Scoring it 0.0
                 # would make the ordering depend on input order, which is an
                 # arbitrary shortlist - so fall back to the raw ratio instead.
+                # Half-weighted because it cannot be cost-adjusted at all: with
+                # no stop the cost-in-R is undefined, so at an equal raw R:R it
+                # must not outrank a candidate whose score already reflects the
+                # round-trip cost. The 0.5 is a stated prior, not a fitted value.
                 scored[r.symbol] = float(min(r.reward_risk, 4.0)) / 4.0 * 0.5
                 fallbacks += 1
             else:

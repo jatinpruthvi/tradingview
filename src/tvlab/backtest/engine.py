@@ -347,6 +347,13 @@ class Backtester:
                                            if next_open else entry)
                                 entry_i = i
                                 entry_tag = str(tag[sig_idx])
+                                # Re-mark the account at this bar's close now that
+                                # the position is open. The top-of-loop MTM ran
+                                # against the pre-entry book, so without this the
+                                # entry fee and the bar's own move would not show
+                                # up until the next bar - a one-bar hole in the
+                                # curve that understates the entry-bar drawdown.
+                                equity_arr[i] = cash + units * c[i]
                                 entry_equity = equity_arr[i]
                                 entry_throttle = res.throttle
                                 pos_arr[i] = units

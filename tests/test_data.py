@@ -3,7 +3,8 @@ import pandas as pd
 import pytest
 
 from tvlab.data.base import (DataError, align_to_execution, bars_per_year,
-                             detect_timeframe, resample, validate_ohlcv)
+                             detect_timeframe, resample, timeframe_seconds,
+                             validate_ohlcv)
 from tvlab.data.store import DataStore
 from tvlab.data.synthetic import SynthSpec, basket, generate
 
@@ -53,18 +54,21 @@ def test_resample_is_ohlc_correct():
     assert d["volume"].sum() == pytest.approx(df["volume"].sum(), rel=1e-6)
 
 
-def test_bias_alignment_does_not_leak_the_in_progress_bar():
+def test_bias_alignment_exposes_only_a_completed_bar():
     df = basket(["BTC/USDT"], n_bars=600, timeframe="4h")["BTC/USDT"]
     bias = resample(df, "1d")
     aligned = align_to_execution(bias, df)
     assert len(aligned) == len(df)
-    # every execution bar sees a bias close that existed at or before its timestamp
+    period = pd.Timedelta(seconds=timeframe_seconds("1d"))
+    # an execution bar may only see a bias bar that has already closed, i.e. one
+    # stamped at or before ts - one bias period. The in-progress bar is a leak.
     for ts in aligned.index[::37]:
         row = aligned.loc[ts]
         if pd.isna(row["close"]):
             continue
-        prior = bias.loc[:ts, "close"].dropna()
-        assert len(prior) and float(row["close"]) == pytest.approx(float(prior.iloc[-1]))
+        completed = bias[bias.index + period <= ts]
+        assert len(completed), f"no completed bias bar at {ts}"
+        assert float(row["close"]) == pytest.approx(float(completed["close"].iloc[-1]))
 
 
 def test_detect_timeframe():

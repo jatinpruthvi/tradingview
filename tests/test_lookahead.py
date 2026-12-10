@@ -86,7 +86,24 @@ def test_centred_rolling_window_would_leak(df):
     assert not r.ok, "detector missed a centred rolling window"
 
 
-def test_bias_frame_alignment_is_causal(df, bias):
-    a = LA.check_alignment(df, bias)
-    assert a["ok"]
+def test_bias_frame_alignment_is_causal(df):
+    a = LA.check_alignment(df, resample(df, "1d"))
+    assert a["ok"], a
     assert a["exec_rows"] == len(df)
+
+
+def test_bias_alignment_detector_catches_an_unshifted_leak(df):
+    """Positive control: the alignment audit must fail on the classic leak.
+
+    Forward-filling the in-progress daily bar onto the 4h index (without the
+    one-bar shift) hands every intraday bar the day's not-yet-formed close. A
+    detector that cannot see that is theatre, so this asserts it can.
+    """
+    from tvlab.data.base import detect_timeframe, timeframe_seconds
+
+    native = resample(df, "1d")
+    period = pd.Timedelta(seconds=timeframe_seconds(detect_timeframe(native)))
+    leaky = (native["close"].reindex(df.index.union(native.index))
+             .ffill().reindex(df.index))
+    leaks = LA._alignment_violations(native["close"], leaky, df.index, period)
+    assert leaks, "detector missed an unshifted (in-progress) bias alignment"

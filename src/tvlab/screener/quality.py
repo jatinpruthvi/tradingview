@@ -54,6 +54,21 @@ RR_SATURATION = 4.0
 #: It will be hit by ordinary chopping regardless of whether the thesis is right.
 MIN_STOP_ATR = 0.5
 
+#: Bar count below which a candidate is rejected outright (``suggest`` default).
+MIN_BARS_REJECT = 100
+
+#: Bar count below which an accepted candidate is still warned about. Layered
+#: above :data:`MIN_BARS_REJECT` on purpose: 100-199 bars is tradeable but thin,
+#: so it is ranked with a warning rather than silently dropped or silently trusted.
+MIN_BARS_WARN = 200
+
+#: How old an unmitigated sweep may be and still count as "fresh" for the
+#: location score. This is a *ranking* heuristic, not the strategy's own
+#: freshness gate (``smc_trend``'s ``max_sweep_age``, default 4), and it is
+#: deliberately a little looser: the screener orders ideas that already fired,
+#: it does not decide whether they should have fired.
+FRESH_SWEEP_MAX_AGE = 6
+
 #: Weights for the composite score. Deliberately explicit and summing to 1.0 so a
 #: reader can see what the ranking actually values. These are judgement, not
 #: fitted parameters - fitting them on 13 trades would be pure noise mining.
@@ -228,7 +243,7 @@ def _location_score(in_zone: bool, sweep_age: Optional[float], structural_stop: 
     invalidation level is a real level rather than an arbitrary ATR multiple.
     """
     parts = [1.0 if in_zone else 0.0,
-             1.0 if (sweep_age is not None and sweep_age <= 6) else 0.0,
+             1.0 if (sweep_age is not None and sweep_age <= FRESH_SWEEP_MAX_AGE) else 0.0,
              1.0 if structural_stop else 0.0]
     return float(np.mean(parts))
 
@@ -330,7 +345,7 @@ def evaluate(
         warnings.append(f"you pay {c_r:.2f}R just to place this trade - the R:R on paper is not the R:R you get")
     if be >= 0.60:
         warnings.append(f"needs a {be * 100:.0f}% win rate; almost no cost-bearing strategy sustains that")
-    if getattr(row, "bars", 0) < 200:
+    if getattr(row, "bars", 0) < MIN_BARS_WARN:
         warnings.append(f"only {row.bars} bars of history - levels are fitted on very little data")
 
     return Candidate(
@@ -354,7 +369,7 @@ def suggest(
     slippage_bps: float,
     min_stop_distance_pct: float = 0.0015,
     max_breakeven: float = 0.60,
-    min_bars: int = 100,
+    min_bars: int = MIN_BARS_REJECT,
     allow_short: bool = True,
 ) -> Dict[str, Any]:
     """Rank a scanned universe into an ordered shortlist with reasoning.

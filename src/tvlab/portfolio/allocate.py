@@ -139,7 +139,11 @@ def _returns_from_equity(equity: Dict[str, pd.Series]) -> pd.DataFrame:
     if not equity:
         return pd.DataFrame()
     frame = pd.DataFrame(equity).sort_index()
-    return frame.pct_change().replace([np.inf, -np.inf], np.nan)
+    # fill_method=None: the first observation has no prior value, so its return
+    # is undefined (NaN), not a padded 0.0. Padding it fabricates a flat first
+    # bar, which biases correlation and volatility; pandas also deprecates the
+    # old implicit 'pad' default.
+    return frame.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
 
 
 def liquidity_from_ohlcv(ohlcv: Dict[str, pd.DataFrame]) -> Dict[str, float]:
@@ -175,7 +179,7 @@ def asset_returns_from_ohlcv(ohlcv: Dict[str, pd.DataFrame]) -> pd.DataFrame:
     closes = {s: df["close"] for s, df in ohlcv.items() if df is not None and len(df)}
     if not closes:
         return pd.DataFrame()
-    return (pd.DataFrame(closes).sort_index().pct_change()
+    return (pd.DataFrame(closes).sort_index().pct_change(fill_method=None)
             .replace([np.inf, -np.inf], np.nan))
 
 

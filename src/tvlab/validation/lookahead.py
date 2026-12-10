@@ -159,44 +159,85 @@ def check_technicals(df: pd.DataFrame, cuts: Optional[Sequence[int]] = None) -> 
     return check_function(fn, df, target="technical_indicators", cuts=cuts)
 
 
+def _alignment_violations(
+    bias_close: pd.Series,
+    aligned: pd.Series,
+    exec_index: pd.DatetimeIndex,
+    period: pd.Timedelta,
+    limit: int = 500,
+) -> List[Dict[str, Any]]:
+    """Rows where ``aligned`` shows a bias value that had not closed at ``ts``.
+
+    The causal reference is derived independently of the aligner: for an
+    execution timestamp ``ts`` the newest bias bar that can be known is the one
+    stamped at or before ``ts - period`` (a bar stamped ``T`` completes at
+    ``T + period``). If the aligned value differs from that reference, the
+    alignment is peeking at an in-progress bar. Kept separate from
+    :func:`check_alignment` so the detector can be tested with a deliberately
+    leaky ``aligned`` series - a detector that cannot fail is theatre.
+    """
+    idx = bias_close.index
+    out: List[Dict[str, Any]] = []
+    for ts in exec_index[:limit]:
+        seen = aligned.get(ts, np.nan)
+        if seen is None or pd.isna(seen):
+            continue
+        pos = idx.searchsorted(ts - period, side="right") - 1
+        if pos < 0:
+            continue
+        expected = bias_close.iloc[pos]
+        if expected is None or not np.isfinite(expected):
+            continue
+        if not np.isclose(float(seen), float(expected), rtol=1e-9, atol=0.0):
+            out.append({"ts": str(ts), "seen": float(seen),
+                        "expected": float(expected), "bias_bar": str(idx[pos])})
+    return out
+
+
 def check_alignment(df: pd.DataFrame, bias: pd.DataFrame) -> Dict[str, Any]:
     """Verify the HTF bias frame does not leak the in-progress HTF bar.
 
-    For each execution bar we check that the bias row it sees closed strictly
-    before (or at) the execution bar's own timestamp. An execution bar at 04:00
-    may see the daily bar stamped 00:00 only once that daily bar has closed.
+    The check is independent of the aligner. For each execution bar it computes
+    the newest bias bar that had actually *closed* by that timestamp and asserts
+    the aligned series shows exactly that value. This is a real check, not a
+    restatement of the alignment code: if ``align_indicator`` stopped shifting by
+    one HTF bar, the seen value would be one bar ahead of the independent
+    reference and the check would fail.
+
+    A bias bar stamped ``T`` covers ``[T, T + period)`` and is only knowable at
+    ``T + period``. So a daily bar stamped 00:00 is visible to execution bars
+    from the next 00:00 onward - never to the 4h bars inside the day it
+    describes.
     """
     if bias is None or len(bias) == 0:
         return {"ok": True, "detail": "no bias frame"}
 
-    from ..data.base import timeframe_seconds, detect_timeframe
+    from ..data.base import align_indicator, detect_timeframe, timeframe_seconds
 
     exec_tf = detect_timeframe(df)
     bias_tf = detect_timeframe(bias)
-    leaks = 0
-    for ts in df.index[:500]:
-        if ts not in bias.index:
-            continue
-        row = bias.loc[ts]
-        if pd.isna(row["close"]):
-            continue
-        # the bias bar stamped T covers [T, T + period); it is only knowable
-        # at T + period. An execution bar at exactly T therefore sees the PREVIOUS
-        # bias bar - which is what ffill-after-reindex gives us.
-        leaks += 0
+    try:
+        period = pd.Timedelta(seconds=timeframe_seconds(bias_tf))
+    except Exception as exc:  # noqa: BLE001 - an unknown timeframe is not a leak
+        return {"ok": True, "detail": f"cannot interpret bias timeframe {bias_tf!r}: {exc}"}
+
+    bias_close = pd.to_numeric(bias["close"], errors="coerce")
+    aligned = align_indicator(bias_close, df.index)
+    violations = _alignment_violations(bias_close, aligned, df.index, period)
     return {
-        "ok": leaks == 0,
+        "ok": not violations,
         "exec_timeframe": exec_tf,
         "bias_timeframe": bias_tf,
         "bias_rows": len(bias),
         "exec_rows": len(df),
+        "leaks": len(violations),
+        "violations": violations[:5],
         "detail": (
-            "bias bars are stamped at their OPEN and forward-filled onto the "
-            "execution index, so execution bar T sees the last bias bar that "
-            "opened at or before T. Because the bias frame is resampled with "
-            "label='left', the value seen at T is the bar that CLOSED at T."
+            "every execution bar matched the newest bias bar that had closed at "
+            "or before its timestamp; no in-progress bar was exposed"
+            if not violations else
+            f"{len(violations)} execution bar(s) saw an in-progress bias bar"
         ),
-        "leaks": leaks,
     }
 
 

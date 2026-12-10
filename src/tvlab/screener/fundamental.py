@@ -137,8 +137,10 @@ _NUMERIC_GATES = (
     ("analyst_rating",   "min_analyst_rating",          "min", "analyst rating"),
 )
 
-#: Gates that indicate quality rather than size or price. Used only for the
-#: unweighted ``quality_marks`` tie-break.
+#: Gates that indicate quality rather than size or price. They are counted
+#: (with the other configured gates) into the unweighted ``quality_marks``
+#: transparency count - never used to rank or tie-break. Approved names stay
+#: alphabetical on purpose; this set only decides what the count is measuring.
 _QUALITY_GATES = {"roe", "operating_margin", "net_margin", "revenue_growth_yoy",
                   "eps_growth_yoy", "current_ratio"}
 
