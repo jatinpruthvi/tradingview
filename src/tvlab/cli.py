@@ -3915,6 +3915,184 @@ def approved_cmd(top_fo, capital, max_slots, max_per_sector, strong_only, no_hig
         )
 
 
+@cli.command("scalp")
+@click.option("--profile", type=click.Choice(["all", "index", "stocks"]), default="all", show_default=True)
+@click.option("--phase0", is_flag=True, help="run Phase-0 structural tradability & cost-hurdle screen only")
+@click.option("--top-fo", type=int, default=100, show_default=True,
+              help="NIFTY + BANKNIFTY + top N liquid NSE F&O stocks")
+@click.option("--symbols", default=None, help="comma-separated symbols override")
+@click.option("--capital", type=float, default=200_000.0, show_default=True)
+@click.option("--chain-source", type=click.Choice(["auto", "nse", "dhan"]), default="auto", show_default=True)
+@click.option("--include-forming", is_flag=True, help="evaluate forming 5m bar too (default: closed bars only)")
+@click.option("--no-events", is_flag=True, help="skip earnings blackout lookup")
+@click.option("--cached", is_flag=True, help="reuse cached 5m OHLCV bars")
+@click.option("--log", "log_to", type=click.Path(path_type=Path), default=DEFAULT_SCAN_LOG, show_default=False,
+              help="append SCALP scan rows to scan_log.jsonl")
+@click.option("--no-log", is_flag=True, help="do not append to scan_log.jsonl")
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+@_catch_data_error
+def scalp_cmd(profile, phase0, top_fo, symbols, capital, chain_source,
+              include_forming, no_events, cached, log_to, no_log, out_path, as_json) -> None:
+    """Run Phase-0 F&O tradability screen or live 30-min NSE option scalp scanner."""
+    import json as _json
+    from .screener.scan_log import append_scan_log
+    from .screener.scalp_scan import ScalpScanConfig, scan_live_scalp
+    from .screener.scalp_tradability import ScalpTradabilityConfig, screen_fo_tradability
+
+    cfg_intra = _cfg("indian_equities", "intraday", None, ())
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+
+    if phase0:
+        if sym_list is None and profile == "index":
+            sym_list = ["NIFTY", "BANKNIFTY"]
+        rows = screen_fo_tradability(
+            symbols=sym_list,
+            cfg=ScalpTradabilityConfig(),
+            app_cfg=cfg_intra,
+            top_fo=(top_fo if profile != "index" else 0),
+            use_cache=cached,
+            chain_source=chain_source,
+        )
+        payload = {"phase0_tradable": [r.to_dict() for r in rows]}
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(_json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        if as_json:
+            click.echo(_json.dumps(payload, indent=2, default=str))
+            return
+        ok_rows = [r for r in rows if r.tradable]
+        console.print(
+            f"\n[bold cyan]PHASE-0 30M SCALP TRADABILITY SCREEN[/bold cyan] | "
+            f"Tradable={len(ok_rows)}/{len(rows)} (min hurdle >= 2.0x rt_cost)"
+        )
+        t_cols = [
+            ("Symbol", "left", -1), ("OK", "left", -1), ("ATR%", "right", 0),
+            ("DTE", "right", 0), ("LTP", "right", 0), ("Spr%", "right", 0),
+            ("Exp30m", "right", 0), ("Cost30m", "right", 0), ("Hurdle", "right", 0),
+            ("OI", "right", 1), ("Reasons", "left", 2),
+        ]
+        t_rows = [
+            [
+                r.symbol, "YES" if r.tradable else "NO", f"{r.atr_pct:.3f}%",
+                str(r.dte or "-"), f"{r.option_ltp:.1f}" if r.option_ltp else "-",
+                f"{r.spread_pct:.2f}%" if r.spread_pct is not None else "-",
+                f"{r.exp_prem_move:.2f}", f"{r.rt_cost_unit:.2f}", f"{r.hurdle_ratio:.2f}x",
+                str(r.option_oi), ", ".join(r.reasons) or "PASS",
+            ]
+            for r in rows[:40]
+        ]
+        _print_fitted("Top 40 F&O Phase-0 Tradability Ranking", t_cols, t_rows, hint="pass --json")
+        return
+
+    res = scan_live_scalp(
+        cfg_intra,
+        sym_list,
+        scan_cfg=ScalpScanConfig(
+            profile=profile,
+            top_fo=top_fo,
+            closed_bars_only=not include_forming,
+            deduplicate=False,
+            include_events=not no_events,
+        ),
+        chain_source=chain_source,
+        use_cache=cached,
+        capital=capital,
+    )
+    if not no_log and res.candidates:
+        append_scan_log(log_to, res.candidates, session="intraday", tier="SCALP")
+
+    payload = {
+        "as_of_ist": res.as_of_ist,
+        "symbols_scanned": res.symbols_scanned,
+        "ban_status": res.ban_status,
+        "events_status": res.events_status,
+        "candidates": [
+            {
+                **c.to_dict(),
+                "scalp_meta": res.meta_by_key.get((c.symbol, c.setup, c.orb_time or ""), {}),
+            }
+            for c in res.candidates
+        ],
+        "errors": res.errors,
+    }
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(_json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    if as_json:
+        click.echo(_json.dumps(payload, indent=2, default=str))
+        return
+
+    app_cands = [c for c in res.candidates if c.approved]
+    console.print(
+        f"\n[bold cyan]TVLAB 30M SCALP SCAN ({profile.upper()})[/bold cyan] | "
+        f"As-of: {res.as_of_ist} | Scanned={res.symbols_scanned} | "
+        f"Signals={len(res.candidates)} | Approved={len(app_cands)} | "
+        f"Ban={res.ban_status} | Events={res.events_status}"
+    )
+    if not res.candidates:
+        console.print("[yellow]No fresh 30m scalp signals on the latest closed bars.[/yellow]")
+        return
+
+    s_cols = [
+        ("Symbol", "left", -1), ("Setup", "left", 1), ("Sig", "left", -1), ("Action", "left", -1),
+        ("COA", "left", 1), ("Contract", "left", 0), ("LTP", "right", -1), ("Spr%", "right", 0),
+        ("Hurdle", "right", 0), ("Status / Vetoes", "left", 2),
+    ]
+    s_rows = []
+    for c in res.candidates[:40]:
+        m = res.meta_by_key.get((c.symbol, c.setup, c.orb_time or ""), {})
+        con = f"{int(c.strike)}{c.option_type}" if (c.strike and c.option_type) else "-"
+        status = f"APPROVED ({c.recommended_lots or 1}x lot={c.lot_size or '-'})" if c.approved else ", ".join(c.vetoes[:2])
+        s_rows.append([
+            c.symbol, c.setup.replace("SCALP_", ""), c.orb_time or "-", c.action,
+            str(c.coa_regime or "-"), con,
+            f"{c.option_ltp:.2f}" if c.option_ltp else "-",
+            f"{c.spread_pct:.2f}%" if c.spread_pct is not None else "-",
+            f"{m.get('hurdle_ratio', 0.0):.2f}x", status,
+        ])
+    _print_fitted("30-Min Scalp Candidates (30m Hard Time Stop)", s_cols, s_rows, hint="pass --json")
+
+
+@cli.command("scalp-report")
+@click.option("--log", "log_to", type=click.Path(path_type=Path), default=DEFAULT_SCAN_LOG, show_default=False)
+@click.option("--min-sessions", type=int, default=10, show_default=True)
+@click.option("--min-trades", type=int, default=20, show_default=True)
+@click.option("--strategy", default=None, help="optional OpenAlgo strategy prefix filter")
+@click.option("--json", "as_json", is_flag=True)
+@_catch_data_error
+def scalp_report_cmd(log_to, min_sessions, min_trades, strategy, as_json) -> None:
+    """Summarize Phase-3 paper-test readiness & SCALP analytics from scan_log + paper trades."""
+    import json as _json
+    from .screener.scalp_scan import summarize_scalp_paper_readiness
+
+    rep = summarize_scalp_paper_readiness(
+        scan_log_path=log_to,
+        strategy_prefix=strategy,
+        min_sessions=min_sessions,
+        min_trades=min_trades,
+    )
+    if as_json:
+        click.echo(_json.dumps(rep, indent=2, default=str))
+        return
+    verdict = "[bold green]READY FOR LIVE[/bold green]" if rep["phase3_ready"] else "[bold yellow]IN PAPER TESTING[/bold yellow]"
+    console.print(
+        f"\n[bold cyan]SCALP PHASE-3 PAPER SCORECARD[/bold cyan] | {verdict}\n"
+        f"  Sessions: {rep['sessions_observed']}/{rep['min_sessions_required']} | "
+        f"Closed Paper Trades: {rep['closed_trades']}/{rep['min_trades_required']}\n"
+        f"  Logged Signals: {rep['logged_signals']} (Approved: {rep['approved_signals']}) | "
+        f"Win Rate: {rep['win_rate']}% | PF: {rep['profit_factor']} | Net PnL: Rs {rep['net_pnl_inr']:,.2f}\n"
+        f"  Hold Time: median {rep['median_hold_min']}m | max {rep['max_hold_min']}m | "
+        f"<=35m cap: {rep['within_35m_cap_pct']}%"
+    )
+    if rep["setup_breakdown"]:
+        console.print(f"  Setup Breakdown: {rep['setup_breakdown']}")
+    if rep["coa_distribution"]:
+        console.print(f"  COA Distribution: {rep['coa_distribution']}")
+    if rep["top_vetoes"]:
+        console.print(f"  Top Vetoes: {rep['top_vetoes']}")
+
+
 # --------------------------------------------------------------- paper (OpenAlgo)
 def _openalgo_client(host: Optional[str], api_key: Optional[str],
                      strategy: Optional[str], env_file: Optional[Path]):
@@ -3994,7 +4172,7 @@ def paper_enable(host, api_key, env_file) -> None:
 @click.option("--top-fo", type=int, default=100, show_default=True)
 @click.option(
     "--tier",
-    type=click.Choice(["strong", "weak", "high", "delivery", "swing_opt", "both", "all"]),
+    type=click.Choice(["strong", "weak", "high", "scalp", "delivery", "swing_opt", "both", "all"]),
     default="weak",
     show_default=True,
     help="which scanner tier to convert into OpenAlgo paper orders (multi-tier/all uses one shared global pass)",
@@ -4183,6 +4361,22 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
             if not no_log and high_c:
                 append_scan_log(log_to, high_c, tier="HIGH")
             _collect_opt(high_c, "HIGH")
+        elif tier == "scalp":
+            from .screener.scalp_scan import ScalpScanConfig, scan_live_scalp
+
+            sc_res = scan_live_scalp(
+                cfg_intra, syms, http=http,
+                scan_cfg=ScalpScanConfig(
+                    profile="all",
+                    top_fo=0 if cached else top_fo,
+                    deduplicate=False,
+                ),
+                use_cache=cached,
+                capital=capital,
+            )
+            if not no_log and sc_res.candidates:
+                append_scan_log(log_to, sc_res.candidates, tier="SCALP")
+            _collect_opt(sc_res.candidates, "SCALP")
 
     orders = orders[: max(1, int(max_orders)) * max(1, len(exit_modes))]
     if not orders:
@@ -4202,8 +4396,14 @@ def paper_scan_trade(symbols, top_fo, tier, with_delivery, product, market_order
             auto_enable_analyzer=enable_analyzer,
         )
         if exit_state_path is not None:
+            if tier == "scalp":
+                from .screener.scalp_scan import exit_policy_from_scalp_preset
+
+                ep_cfg = exit_policy_from_scalp_preset(mode_override=exit_modes[0])
+            else:
+                ep_cfg = ExitPolicyConfig(mode=exit_modes[0])
             mgr = PositionExitManager(
-                ExitPolicyConfig(mode=exit_modes[0]),
+                ep_cfg,
                 state_path=exit_state_path,
             )
             for req, r in zip(orders, results):
@@ -4458,7 +4658,7 @@ def _make_watch_session(cfg_intra, wcfg, *, client, http, quote_feed):
               help="poll interval in seconds (min 15s)")
 @click.option("--top-fo", type=int, default=100, show_default=True,
               help="NIFTY + top N liquid F&O names")
-@click.option("--tier", type=click.Choice(["strong", "weak", "high", "both", "all"]),
+@click.option("--tier", type=click.Choice(["strong", "weak", "high", "scalp", "both", "all"]),
               default="weak", show_default=True)
 @click.option("--product", type=click.Choice(["MIS", "NRML"]), default="MIS", show_default=True)
 @click.option("--market-order", is_flag=True, help="use MARKET instead of LIMIT @ opt_entry_limit")
@@ -4526,6 +4726,19 @@ def paper_watch(interval, top_fo, tier, product, market_order, chain_source,
         raise click.BadParameter(str(exc), param_hint="--exit-mode") from exc
 
     cfg_intra = _cfg("indian_equities", "intraday", None, ())
+    if tier == "scalp":
+        from .screener.scalp_scan import exit_policy_from_scalp_preset
+
+        watch_ep = exit_policy_from_scalp_preset(mode_override=parsed_modes[0])
+    else:
+        watch_ep = ExitPolicyConfig(
+            mode=parsed_modes[0],
+            breakeven_at_gain_pct=breakeven_pct,
+            trail_drawdown_pct=trail_pct,
+            entry_timeout_min=entry_timeout_min,
+            protect_broker_sl=bool(protect_broker_sl and len(parsed_modes) == 1),
+        )
+
     wcfg = WatchConfig(
         interval_sec=max(15, int(interval)),
         top_fo=top_fo,
@@ -4546,13 +4759,7 @@ def paper_watch(interval, top_fo, tier, product, market_order, chain_source,
         scan_log_path=None if no_log else log_to,
         exit_mode=exit_mode,
         tag_exit_mode=True if (tag_exit_mode or len(parsed_modes) > 1) else None,
-        exit_policy=ExitPolicyConfig(
-            mode=parsed_modes[0],
-            breakeven_at_gain_pct=breakeven_pct,
-            trail_drawdown_pct=trail_pct,
-            entry_timeout_min=entry_timeout_min,
-            protect_broker_sl=bool(protect_broker_sl and len(parsed_modes) == 1),
-        ),
+        exit_policy=watch_ep,
         exit_state_path=Path("data/cache/paper_open_positions.json"),
         live_trades_path=Path("data/cache/live_trades.jsonl"),
     )

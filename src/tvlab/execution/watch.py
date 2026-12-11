@@ -192,6 +192,7 @@ class PaperWatchSession:
         self._orders_submitted_today: int = 0
         self._submitted_strategies: Set[str] = set()
         self._eod_closed_done: bool = False
+        self._scalp_state: Optional[Any] = None
         self._proxy_store = _DailyCachedStore(self.raw_store, self._daily_cache)
         self._exit_modes: Tuple[str, ...] = parse_exit_modes(self.wcfg.exit_mode)
         self._tag_exit_mode: bool = (
@@ -199,7 +200,14 @@ class PaperWatchSession:
             if self.wcfg.tag_exit_mode is not None
             else (len(self._exit_modes) > 1)
         )
-        policy = self.wcfg.exit_policy or ExitPolicyConfig(mode=self._exit_modes[0])
+        policy = self.wcfg.exit_policy
+        if policy is None:
+            if str(self.wcfg.tier).lower() == "scalp":
+                from ..screener.scalp_scan import exit_policy_from_scalp_preset  # noqa: PLC0415
+
+                policy = exit_policy_from_scalp_preset(mode_override=self._exit_modes[0])
+            else:
+                policy = ExitPolicyConfig(mode=self._exit_modes[0])
         self.exit_manager = PositionExitManager(policy, state_path=self.wcfg.exit_state_path)
 
     def _reset_for_day(self, today: date) -> None:
@@ -332,6 +340,8 @@ class PaperWatchSession:
 
     def _select_triggered_symbols(self, live_prices: Mapping[str, float], today: date) -> List[str]:
         """Filter to symbols near/breaking Opening Range or PDH (plus uncached names)."""
+        if str(self.wcfg.tier).lower() == "scalp":
+            return list(self._symbols)
         if not live_prices:
             return list(self._symbols)
 
@@ -382,9 +392,12 @@ class PaperWatchSession:
             )
 
         t_now = now.time()
+        is_scalp_tier = str(self.wcfg.tier).lower() == "scalp"
+        eff_last = "14:40" if (is_scalp_tier and self.wcfg.last_entry_hhmm == "15:00") else self.wcfg.last_entry_hhmm
+        eff_sqoff = "15:10" if (is_scalp_tier and self.wcfg.squareoff_hhmm == "15:15") else self.wcfg.squareoff_hhmm
         t_start = _parse_hhmm(self.wcfg.session_start_hhmm)
-        t_last = _parse_hhmm(self.wcfg.last_entry_hhmm)
-        t_sqoff = _parse_hhmm(self.wcfg.squareoff_hhmm)
+        t_last = _parse_hhmm(eff_last)
+        t_sqoff = _parse_hhmm(eff_sqoff)
         t_close = _parse_hhmm(self.wcfg.market_close_hhmm)
 
         if t_now >= t_close:
@@ -580,6 +593,41 @@ class PaperWatchSession:
                         seen.add(added_sym)
 
             seen_nfo: Set[str] = set()
+            if tier == "scalp":
+                try:
+                    from ..screener.scalp_scan import (  # noqa: PLC0415
+                        ScalpScanConfig,
+                        ScalpScanState,
+                        scan_live_scalp,
+                    )
+
+                    if self._scalp_state is None:
+                        self._scalp_state = ScalpScanState()
+                    res_sc = scan_live_scalp(
+                        self.cfg,
+                        triggered,
+                        scan_cfg=ScalpScanConfig(
+                            profile="all",
+                            top_fo=self.wcfg.top_fo,
+                            closed_bars_only=True,
+                            deduplicate=True,
+                            include_events=self.wcfg.include_news,
+                        ),
+                        store=cycle_store,
+                        http=cycle_http,
+                        dhan_client=self.dhan,
+                        nse_source=cycle_nse,
+                        state=self._scalp_state,
+                        chain_source=self.wcfg.chain_source,
+                        use_cache=False,
+                        now_ist=now,
+                        capital=self.wcfg.capital,
+                    )
+                    errors.update(res_sc.errors)
+                    _collect(res_sc.candidates, "SCALP", seen_nfo)
+                except Exception as exc:  # noqa: BLE001
+                    errors["scalp"] = f"{type(exc).__name__}: {exc}"
+
             if tier in ("strong", "both", "all"):
                 try:
                     sc, errs = scan_live_options(

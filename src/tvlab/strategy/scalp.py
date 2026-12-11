@@ -67,6 +67,8 @@ class ScalpLifecycleConfig:
     force_flat_at_ist: str = "15:10"
     max_open_positions: int = 1
     cooldown_bars_after_loss: int = 2
+    cooldown_min_after_loss: float = 0.0
+    max_per_sector: int = 0
     max_entries_per_day: int = 4
     max_consecutive_losses_per_day: int = 2
     daily_loss_limit_pct: float = 0.015
@@ -99,6 +101,8 @@ class DayRiskGuard:
         self._consec_losses: int = 0
         self._day_pnl: float = 0.0
         self._last_stop_bar: Optional[int] = None
+        self._last_stop_ts: Dict[str, datetime] = {}
+        self._open_sectors: Dict[str, str] = {}
 
     def _roll_day(self, ts: Any) -> date:
         d = _to_ist_datetime(ts).date()
@@ -109,6 +113,8 @@ class DayRiskGuard:
             self._consec_losses = 0
             self._day_pnl = 0.0
             self._last_stop_bar = None
+            self._last_stop_ts.clear()
+            self._open_sectors.clear()
         return d
 
     def can_enter(
@@ -117,12 +123,19 @@ class DayRiskGuard:
         symbol: str,
         *,
         bar_index: Optional[int] = None,
+        sector: Optional[str] = None,
     ) -> Tuple[bool, Optional[str]]:
         self._roll_day(ts)
         sym = str(symbol).upper()
 
         if len(self._open_symbols) >= max(1, int(self.cfg.max_open_positions)):
             return False, "max_open_positions"
+
+        sec = str(sector).strip().upper() if sector else ""
+        if sec and self.cfg.max_per_sector > 0:
+            sec_open = sum(1 for s in self._open_symbols if self._open_sectors.get(s) == sec)
+            if sec_open >= int(self.cfg.max_per_sector):
+                return False, "max_per_sector"
 
         if self.cfg.daily_loss_limit_pct > 0 and self._day_pnl <= -abs(self.equity * self.cfg.daily_loss_limit_pct):
             return False, "daily_loss_limit"
@@ -146,6 +159,14 @@ class DayRiskGuard:
             return False, "max_entries_per_day"
 
         if (
+            self.cfg.cooldown_min_after_loss > 0
+            and sym in self._last_stop_ts
+        ):
+            elapsed_min = (_to_ist_datetime(ts) - self._last_stop_ts[sym]).total_seconds() / 60.0
+            if elapsed_min < float(self.cfg.cooldown_min_after_loss):
+                return False, "cooldown_time"
+
+        if (
             bar_index is not None
             and self._last_stop_bar is not None
             and self.cfg.cooldown_bars_after_loss > 0
@@ -155,10 +176,12 @@ class DayRiskGuard:
 
         return True, None
 
-    def on_entry(self, ts: Any, symbol: str) -> None:
+    def on_entry(self, ts: Any, symbol: str, *, sector: Optional[str] = None) -> None:
         self._roll_day(ts)
         sym = str(symbol).upper()
         self._open_symbols.add(sym)
+        if sector:
+            self._open_sectors[sym] = str(sector).strip().upper()
         self._entries_per_symbol[sym] = self._entries_per_symbol.get(sym, 0) + 1
 
     def on_exit(
@@ -173,14 +196,17 @@ class DayRiskGuard:
         self._roll_day(ts)
         sym = str(symbol).upper()
         self._open_symbols.discard(sym)
+        self._open_sectors.pop(sym, None)
         self._day_pnl += float(pnl)
         self.equity += float(pnl)
         if float(pnl) < 0:
             self._consec_losses += 1
         elif float(pnl) > 0:
             self._consec_losses = 0
-        if is_stop and bar_index is not None:
-            self._last_stop_bar = int(bar_index)
+        if is_stop:
+            self._last_stop_ts[sym] = _to_ist_datetime(ts)
+            if bar_index is not None:
+                self._last_stop_bar = int(bar_index)
 
 
 def ist_session_dates(index: pd.DatetimeIndex, tz: ZoneInfo = IST) -> pd.Series:
@@ -280,10 +306,20 @@ def _scalp_context(
     use_bias: bool,
     bias_ema: int,
     bias_mode: str,
+    min_atr_pctile: Optional[float] = None,
+    atr_pctile_window: int = 60,
+    require_vwap_volume: bool = False,
 ) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
     atr_s = atr(df, atr_period)
     apct = atr_pct(df, atr_period)
     vol_ok = (apct >= float(min_atr_pct)) if (min_atr_pct and min_atr_pct > 0) else pd.Series(True, index=df.index)
+    if min_atr_pctile is not None and 0.0 < float(min_atr_pctile) < 1.0:
+        w = max(15, int(atr_pctile_window))
+        pct_thresh = apct.shift(1).rolling(w, min_periods=max(10, w // 2)).quantile(float(min_atr_pctile))
+        vol_ok = vol_ok & (pct_thresh.isna() | (apct >= pct_thresh))
+    if require_vwap_volume:
+        _, vmode = session_vwap_or_twap(df)
+        vol_ok = vol_ok & (vmode == "vwap")
     win_ok = ist_window_mask(df.index, allow_midday=allow_midday)
     if use_bias and bias is not None and not bias.empty:
         b_dir = trend_filter(
@@ -346,6 +382,9 @@ class ScalpVwapPullback(Strategy):
         "ema_slow": 21,
         "atr_period": 14,
         "min_atr_pct": 0.0005,
+        "min_atr_pctile": None,
+        "atr_pctile_window": 60,
+        "require_vwap_volume": False,
         "stop_buffer_atr": 0.25,
         "r_multiple": 2.0,
         "use_bias": True,
@@ -363,6 +402,9 @@ class ScalpVwapPullback(Strategy):
             df, bias, atr_period=p["atr_period"], min_atr_pct=p["min_atr_pct"],
             allow_midday=p["allow_midday"], use_bias=p["use_bias"],
             bias_ema=p["bias_ema"], bias_mode=p["bias_mode"],
+            min_atr_pctile=p.get("min_atr_pctile"),
+            atr_pctile_window=int(p.get("atr_pctile_window", 60)),
+            require_vwap_volume=bool(p.get("require_vwap_volume", False)),
         )
         anchor, _ = session_vwap_or_twap(df)
         ef = ema(df["close"], int(p["ema_fast"]))
@@ -396,6 +438,9 @@ class ScalpSweepReclaim(Strategy):
         "sweep_window": 1,
         "atr_period": 14,
         "min_atr_pct": 0.0005,
+        "min_atr_pctile": None,
+        "atr_pctile_window": 60,
+        "require_vwap_volume": False,
         "stop_buffer_atr": 0.20,
         "r_multiple": 2.0,
         "use_bias": True,
@@ -413,6 +458,9 @@ class ScalpSweepReclaim(Strategy):
             df, bias, atr_period=p["atr_period"], min_atr_pct=p["min_atr_pct"],
             allow_midday=p["allow_midday"], use_bias=p["use_bias"],
             bias_ema=p["bias_ema"], bias_mode=p["bias_mode"],
+            min_atr_pctile=p.get("min_atr_pctile"),
+            atr_pctile_window=int(p.get("atr_pctile_window", 60)),
+            require_vwap_volume=bool(p.get("require_vwap_volume", False)),
         )
         lb = int(p["sweep_lookback"])
         sw_hi = df["high"].shift(1).rolling(lb, min_periods=lb).max()
@@ -450,6 +498,9 @@ class ScalpBbSqueeze(Strategy):
         "rsi_short_max": 45.0,
         "atr_period": 14,
         "min_atr_pct": 0.0005,
+        "min_atr_pctile": None,
+        "atr_pctile_window": 60,
+        "require_vwap_volume": False,
         "r_multiple": 2.2,
         "use_bias": True,
         "bias_ema": 50,
@@ -466,6 +517,9 @@ class ScalpBbSqueeze(Strategy):
             df, bias, atr_period=p["atr_period"], min_atr_pct=p["min_atr_pct"],
             allow_midday=p["allow_midday"], use_bias=p["use_bias"],
             bias_ema=p["bias_ema"], bias_mode=p["bias_mode"],
+            min_atr_pctile=p.get("min_atr_pctile"),
+            atr_pctile_window=int(p.get("atr_pctile_window", 60)),
+            require_vwap_volume=bool(p.get("require_vwap_volume", False)),
         )
         bb = bollinger(df, int(p["bb_period"]), float(p["bb_std"]))
         sq_thresh = bb["bb_width"].shift(1).rolling(

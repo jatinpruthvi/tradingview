@@ -26,6 +26,7 @@ import pandas as pd
 from ..config import AppConfig
 from ..data.base import bars_per_year
 from ..data.store import DataStore
+from ..indicators.technical import atr
 from ..pipeline import build_strategy
 from .metrics import full_report
 from .option_costs import (
@@ -530,6 +531,8 @@ class OptionSimConfig:
     max_hold_min: Optional[float] = None
     max_total_idea_age_min: Optional[float] = None
     force_flat_tod: Optional[str] = None       # IST "HH:MM" hard flatten/cancel
+    min_edge_cost_mult: Optional[float] = None # require exp prem move >= mult * rt cost
+    floor_sl_to_spread_mult: float = 0.0       # floor SL >= mult * 2 * spread_bps
 
 
 @dataclass
@@ -568,6 +571,7 @@ def simulate_options(
     bpy = bars_per_year(timeframe, cfg.universe.market)
 
     rv_arr = causal_session_rv(df, window_sessions=20)
+    atr_arr = atr(df, 14).to_numpy(dtype="float64") if (opt_cfg.min_edge_cost_mult and opt_cfg.min_edge_cost_mult > 0) else None
     prev_deliv, prev_deliv_q = causal_prev_delivery(df, daily_df=daily_df)
     sess_horizons = _session_horizon_bars(times, exit_sig, fallback=opt_cfg.default_eod_horizon_bars)
     entry_cutoff = _tod_minutes(opt_cfg.max_entry_tod) if opt_cfg.max_entry_tod is not None else None
@@ -627,16 +631,22 @@ def simulate_options(
         elapsed_days = max(0.0, (times[bar_i] - times[entry_i]).total_seconds() / 86400.0)
         return max(1e-7, t_entry_yrs - elapsed_days / 365.0)
 
-    def _stop_pct() -> float:
-        # Moneyness-aware premium stop: rescale the flat fraction by the entry
-        # delta so the loss expressed in spot terms is stop-consistent across
-        # OTM/ITM. Off unless the config asks for it.
-        if opt_cfg.moneyness_aware_stop and np.isfinite(delta_entry) and abs(delta_entry) > 0:
-            return premium_stop_pct_for_delta(
-                abs(delta_entry), base_pct=opt_cfg.premium_stop_pct,
+    def _effective_stop_pct(delta_val: float) -> float:
+        base = (
+            premium_stop_pct_for_delta(
+                abs(delta_val), base_pct=opt_cfg.premium_stop_pct,
                 ref_delta=opt_cfg.target_delta,
             )
-        return opt_cfg.premium_stop_pct
+            if (opt_cfg.moneyness_aware_stop and np.isfinite(delta_val) and abs(delta_val) > 0)
+            else opt_cfg.premium_stop_pct
+        )
+        if opt_cfg.floor_sl_to_spread_mult > 0:
+            floor_sp = float(opt_cfg.floor_sl_to_spread_mult) * (2.0 * slip_rate)
+            return min(0.95, max(base, floor_sp))
+        return base
+
+    def _stop_pct() -> float:
+        return _effective_stop_pct(delta_entry)
 
     def _sell_fee(proceeds: float) -> float:
         if cost_calc is not None:
@@ -941,13 +951,7 @@ def simulate_options(
             delta_tmp = _position_greeks(
                 spot_in_px, k_in, k_short_in, t_yrs_in, iv_in, want_side_in, opt_cfg.rate,
             )["delta"]
-            stop_pct_in = (
-                premium_stop_pct_for_delta(
-                    abs(delta_tmp), base_pct=opt_cfg.premium_stop_pct, ref_delta=opt_cfg.target_delta,
-                )
-                if (opt_cfg.moneyness_aware_stop and np.isfinite(delta_tmp) and abs(delta_tmp) > 0)
-                else opt_cfg.premium_stop_pct
-            )
+            stop_pct_in = _effective_stop_pct(delta_tmp)
             prem_budget = min(
                 risk_dollars_in / max(stop_pct_in, 0.05),
                 eq_arr[bar_i] * opt_cfg.max_premium_pct,
@@ -963,6 +967,34 @@ def simulate_options(
             if qty <= 0:
                 _bump("zero_size")
                 return False
+
+            if opt_cfg.min_edge_cost_mult is not None and opt_cfg.min_edge_cost_mult > 0 and atr_arr is not None:
+                a_idx = min(max(sig_idx_in, 0), len(atr_arr) - 1)
+                atr_val = float(atr_arr[a_idx])
+                if np.isfinite(atr_val) and atr_val > 0:
+                    hold_b = max(int(opt_cfg.max_hold_bars), 1)
+                    exp_prem_move = abs(delta_tmp) * atr_val * math.sqrt(hold_b)
+                    rt_spread_u = fair_opt_px * (2.0 * slip_rate)
+                    if cost_calc is not None:
+                        ch_u = (
+                            cost_calc.buy_cost(qty * fill_in_px).total
+                            + cost_calc.sell_cost(qty * fill_in_px).total
+                        ) / max(qty, 1e-9)
+                    else:
+                        ch_u = 2.0 * fill_in_px * fee_rate
+                    hold_m = float(opt_cfg.max_hold_min) if opt_cfg.max_hold_min else (hold_b * 5.0)
+                    dt_y = hold_m / (365.0 * 24.0 * 60.0)
+                    p0_t, _, _ = _position_px(
+                        spot_in_px, k_in, k_short_in, t_yrs_in, iv_in, want_side_in, opt_cfg.rate,
+                    )
+                    p1_t, _, _ = _position_px(
+                        spot_in_px, k_in, k_short_in, max(1e-7, t_yrs_in - dt_y), iv_in, want_side_in, opt_cfg.rate,
+                    )
+                    theta_u = max(0.0, p0_t - p1_t)
+                    rt_cost_u = rt_spread_u + ch_u + theta_u
+                    if rt_cost_u > 1e-9 and exp_prem_move < float(opt_cfg.min_edge_cost_mult) * rt_cost_u:
+                        _bump("cost_hurdle")
+                        return False
             cost = qty * fill_in_px
             if cost_calc is not None:
                 if k_short_in is None:

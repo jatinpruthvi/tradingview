@@ -1,0 +1,131 @@
+# Canonical 30-Minute NSE F&O Single-Stock Option Scalping Preset
+# Spec: docs/superpowers/specs/2026-12-11-nse-stocks-scalp-30m-design.md
+
+profile: stocks
+
+lifecycle:
+  signal_ttl_bars: 1
+  entry_timeout_min: 5.0
+  max_position_age_min: 30.0
+  max_hold_bars: 6
+  hard_time_stop: true
+  max_total_idea_age_min: 35.0
+  soft_time_stop_min: 15.0
+  mode: dynamic
+  no_entry_before_ist: "09:20"
+  no_entry_after_ist: "14:40"
+  force_flat_at_ist: "15:10"
+
+risk:
+  initial_capital: 200000.0
+  max_open_positions: 2
+  max_per_sector: 1
+  cooldown_bars_after_loss: 2
+  cooldown_min_after_loss: 10.0
+  max_entries_per_day: 6
+  max_consecutive_losses_per_day: 2
+  daily_loss_limit_pct: 0.015
+  daily_loss_limit_inr: 3000.0
+  risk_per_trade: 0.02
+  max_premium_pct: 0.25
+  discrete_lots: false
+
+strategy_params:
+  require_vwap_volume: true
+  min_atr_pct: 0.0012
+  min_atr_pctile: 0.50
+  atr_pctile_window: 60
+
+sector_map:
+  HDFCBANK: BANKING
+  ICICIBANK: BANKING
+  AXISBANK: BANKING
+  SBIN: BANKING
+  BAJFINANCE: NBFC
+  RELIANCE: ENERGY
+  INFY: IT
+  TCS: IT
+  TMPV: AUTO
+  MARUTI: AUTO
+  "M&M": AUTO
+  LT: INFRA
+  BHARTIARTL: TELECOM
+  TATASTEEL: METALS
+  HINDALCO: METALS
+  SUNPHARMA: PHARMA
+
+exit_policy:
+  mode: dynamic
+  time_stop_min: 30.0
+  orb_time_stop_min: 30.0
+  hard_time_stop: true
+  max_total_idea_age_min: 35.0
+  soft_time_stop_min: 15.0
+  keep_hard_target_in_dynamic: true
+  failed_breakout_stop: false
+  breakeven_at_gain_pct: 0.12
+  breakeven_buffer_pct: 0.02
+  trail_after_gain_pct: 0.18
+  trail_drawdown_pct: 0.08
+  partial_tp_gain_pct: 0.0
+  partial_tp_fraction: 0.50
+  entry_timeout_min: 5.0
+
+tournament:
+  symbols:
+    RELIANCE: "RELIANCE.NS"
+    HDFCBANK: "HDFCBANK.NS"
+    ICICIBANK: "ICICIBANK.NS"
+    AXISBANK: "AXISBANK.NS"
+    SBIN: "SBIN.NS"
+    BAJFINANCE: "BAJFINANCE.NS"
+    INFY: "INFY.NS"
+    TCS: "TCS.NS"
+    TMPV: "TMPV.NS"
+    MARUTI: "MARUTI.NS"
+    "M&M": "M&M.NS"
+    LT: "LT.NS"
+    BHARTIARTL: "BHARTIARTL.NS"
+    TATASTEEL: "TATASTEEL.NS"
+    HINDALCO: "HINDALCO.NS"
+    SUNPHARMA: "SUNPHARMA.NS"
+  timeframe: "5m"
+  bias_timeframe: "1h"
+  strategies:
+    - scalp_vwap_pullback
+    - scalp_sweep_reclaim
+    - scalp_bb_squeeze
+  entry_styles:
+    scalp_vwap_pullback: limit_at_signal
+    scalp_sweep_reclaim: limit_at_signal
+    scalp_bb_squeeze: market
+  entry_limit_offset_bps: 50.0
+  entry_fill_assumption: cross
+  entry_timeouts: [5.0]
+  target_deltas: [0.55, 0.65]
+  dtes: [7.0, 14.0, 21.0]
+  sl_grid: [0.20, 0.25]
+  exit_mechanisms:
+    hard_tp:
+      tp_grid: [1.20, 1.30]
+      breakeven_at_gain_pct: 0.0
+      trail_after_gain_pct: 0.0
+      partial_tp_gain_pct: 0.0
+    trail:
+      tp_grid: [null]
+      breakeven_at_gain_pct: 0.12
+      breakeven_buffer_pct: 0.02
+      trail_after_gain_pct: 0.18
+      trail_drawdown_pct: 0.08
+      partial_tp_gain_pct: 0.0
+    partial:
+      tp_grid: [null]
+      breakeven_at_gain_pct: 0.0
+      trail_after_gain_pct: 0.0
+      partial_tp_gain_pct: 0.18
+      partial_tp_fraction: 0.50
+  floor_sl_to_spread_mult: 3.0
+  min_edge_cost_mult: 2.0
+  spread_stress_bps: [75.0, 50.0, 100.0]
+  iv_rv_markup: 1.05
+  use_rupee_costs: true
