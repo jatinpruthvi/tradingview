@@ -91,7 +91,13 @@ class ExitPolicyConfig:
     partial_tp_fraction: float = 0.50
     keep_hard_target_in_dynamic: bool = False
     time_stop_min: float = 90.0              # exit flat/losing positions after N mins (0 disables)
+    orb_time_stop_min: float = 45.0          # tighter time stop for ORB setups when losing/flat
     time_stop_min_gain_pct: float = 0.0
+    hard_time_stop: bool = False             # unconditional TIME_STOP at eff_time_stop (incl. winners)
+    max_total_idea_age_min: Optional[float] = None  # cap (now - opened_at) across pending + open
+    soft_time_stop_min: Optional[float] = None      # early exit if losing after N mins from fill
+    failed_breakout_stop: bool = True        # exit losing breakouts if spot closes back inside OR/level
+    failed_breakout_buffer_pct: float = 0.0015
     default_sl_pct: float = 0.40
     default_tp_mult: float = 2.00
     exit_pricetype: str = "MARKET"           # "MARKET" | "LIMIT"
@@ -141,6 +147,8 @@ class TrackedPosition:
     opened_at_iso: str
     spot_entry: Optional[float] = None
     spot_stop: Optional[float] = None
+    breakout_level: Optional[float] = None
+    setup: Optional[str] = None
     initial_option_stop: Optional[float] = None
     active_option_stop: Optional[float] = None
     option_target: Optional[float] = None
@@ -200,6 +208,25 @@ class TrackedPosition:
 
         return floor
 
+    @staticmethod
+    def _elapsed_minutes(anchor_iso: Optional[str], now_ist: datetime) -> Optional[float]:
+        if not anchor_iso:
+            return None
+        try:
+            anchor_dt = datetime.fromisoformat(anchor_iso)
+            ref_dt = (
+                now_ist.astimezone(_IST)
+                if (anchor_dt.tzinfo and now_ist.tzinfo)
+                else now_ist.replace(tzinfo=None)
+            )
+            if anchor_dt.tzinfo:
+                anchor_dt = anchor_dt.astimezone(_IST)
+            else:
+                ref_dt = ref_dt.replace(tzinfo=None)
+            return (ref_dt - anchor_dt).total_seconds() / 60.0
+        except ValueError:
+            return None
+
     def _classify_stop_reason(self) -> str:
         if self.active_option_stop is None or self.initial_option_stop is None:
             return "STOP_LOSS"
@@ -236,6 +263,35 @@ class TrackedPosition:
                     symbol=self.symbol, exchange=self.exchange, product=self.product,
                     strategy=self.strategy, tier=self.tier, action="SELL",
                     qty=int(self.qty_remaining), reason="STOP_SPOT",
+                    opt_ltp=round(float(opt_ltp), 2), spot_px=round(float(spot_px), 2),
+                    active_stop=self.active_option_stop, target=self.option_target,
+                    best_opt_ltp=round(max(self.best_option_ltp, opt_ltp), 2),
+                    gain_pct=round(gain_now * 100.0, 2),
+                )
+
+        # 1b. Failed-breakout invalidation when a breakout entry falls back below breakout_level while red
+        if (
+            eff_cfg.mode == "dynamic"
+            and eff_cfg.failed_breakout_stop
+            and self.breakout_level is not None
+            and self.breakout_level > 0
+            and spot_px is not None
+            and spot_px > 0
+            and gain_now < 0.0
+        ):
+            ref_best = self.best_spot if self.best_spot is not None else self.spot_entry
+            buf = max(0.0, float(eff_cfg.failed_breakout_buffer_pct))
+            if self.is_put:
+                armed = ref_best is not None and ref_best <= self.breakout_level
+                failed_brk = spot_px > self.breakout_level * (1.0 + buf)
+            else:
+                armed = ref_best is not None and ref_best >= self.breakout_level
+                failed_brk = spot_px < self.breakout_level * (1.0 - buf)
+            if armed and failed_brk:
+                return ExitDecision(
+                    symbol=self.symbol, exchange=self.exchange, product=self.product,
+                    strategy=self.strategy, tier=self.tier, action="SELL",
+                    qty=int(self.qty_remaining), reason="FAILED_BREAKOUT",
                     opt_ltp=round(float(opt_ltp), 2), spot_px=round(float(spot_px), 2),
                     active_stop=self.active_option_stop, target=self.option_target,
                     best_opt_ltp=round(max(self.best_option_ltp, opt_ltp), 2),
@@ -307,30 +363,62 @@ class TrackedPosition:
                 gain_pct=round(gain_now * 100.0, 2),
             )
 
-        # 5. Theta / Time stop in dynamic mode if flat/negative after N minutes from fill
-        time_anchor = self.filled_at_iso or self.opened_at_iso
-        if eff_cfg.mode == "dynamic" and eff_cfg.time_stop_min > 0 and time_anchor:
-            try:
-                opened_dt = datetime.fromisoformat(time_anchor)
-                ref_dt = now_ist.astimezone(_IST) if (opened_dt.tzinfo and now_ist.tzinfo) else now_ist.replace(tzinfo=None)
-                if opened_dt.tzinfo:
-                    opened_dt = opened_dt.astimezone(_IST)
-                else:
-                    ref_dt = ref_dt.replace(tzinfo=None)
-                elapsed_min = (ref_dt - opened_dt).total_seconds() / 60.0
-                if elapsed_min >= eff_cfg.time_stop_min and gain_now < eff_cfg.time_stop_min_gain_pct:
-                    return ExitDecision(
-                        symbol=self.symbol, exchange=self.exchange, product=self.product,
-                        strategy=self.strategy, tier=self.tier, action="SELL",
-                        qty=int(self.qty_remaining), reason="TIME_STOP",
-                        opt_ltp=round(float(opt_ltp), 2),
-                        spot_px=round(float(spot_px), 2) if spot_px else None,
-                        active_stop=self.active_option_stop, target=self.option_target,
-                        best_opt_ltp=round(self.best_option_ltp, 2),
-                        gain_pct=round(gain_now * 100.0, 2),
-                    )
-            except ValueError:
-                pass
+        # 5. Soft losing time stop, total-idea-age cap, and hard/conditional TIME_STOP
+        fill_anchor = self.filled_at_iso or self.opened_at_iso
+        elapsed_fill = self._elapsed_minutes(fill_anchor, now_ist)
+        elapsed_total = self._elapsed_minutes(self.opened_at_iso, now_ist)
+
+        if (
+            eff_cfg.mode == "dynamic"
+            and eff_cfg.soft_time_stop_min is not None
+            and eff_cfg.soft_time_stop_min > 0
+            and elapsed_fill is not None
+            and elapsed_fill >= eff_cfg.soft_time_stop_min
+            and gain_now < eff_cfg.time_stop_min_gain_pct
+        ):
+            return ExitDecision(
+                symbol=self.symbol, exchange=self.exchange, product=self.product,
+                strategy=self.strategy, tier=self.tier, action="SELL",
+                qty=int(self.qty_remaining), reason="LOSING_TIME_STOP",
+                opt_ltp=round(float(opt_ltp), 2),
+                spot_px=round(float(spot_px), 2) if spot_px else None,
+                active_stop=self.active_option_stop, target=self.option_target,
+                best_opt_ltp=round(self.best_option_ltp, 2),
+                gain_pct=round(gain_now * 100.0, 2),
+            )
+
+        eff_time_stop = eff_cfg.time_stop_min
+        if (
+            eff_time_stop > 0
+            and eff_cfg.orb_time_stop_min > 0
+            and self.setup
+            and "ORB" in self.setup.upper()
+        ):
+            eff_time_stop = min(eff_time_stop, eff_cfg.orb_time_stop_min)
+
+        hit_total_cap = (
+            eff_cfg.max_total_idea_age_min is not None
+            and eff_cfg.max_total_idea_age_min > 0
+            and elapsed_total is not None
+            and elapsed_total >= eff_cfg.max_total_idea_age_min
+        )
+        hit_fill_cap = (
+            eff_time_stop > 0
+            and elapsed_fill is not None
+            and elapsed_fill >= eff_time_stop
+            and (eff_cfg.hard_time_stop or gain_now < eff_cfg.time_stop_min_gain_pct)
+        )
+        if eff_cfg.mode == "dynamic" and (hit_total_cap or hit_fill_cap):
+            return ExitDecision(
+                symbol=self.symbol, exchange=self.exchange, product=self.product,
+                strategy=self.strategy, tier=self.tier, action="SELL",
+                qty=int(self.qty_remaining), reason="TIME_STOP",
+                opt_ltp=round(float(opt_ltp), 2),
+                spot_px=round(float(spot_px), 2) if spot_px else None,
+                active_stop=self.active_option_stop, target=self.option_target,
+                best_opt_ltp=round(self.best_option_ltp, 2),
+                gain_pct=round(gain_now * 100.0, 2),
+            )
 
         return None
 
@@ -465,6 +553,8 @@ class PositionExitManager:
             opened_at_iso=ts,
             spot_entry=float(spot_entry) if spot_entry else None,
             spot_stop=float(req.spot_stop) if req.spot_stop else None,
+            breakout_level=float(req.breakout_level) if req.breakout_level else None,
+            setup=req.setup,
             initial_option_stop=float(sl_px) if sl_px else None,
             active_option_stop=float(sl_px) if sl_px else None,
             option_target=float(tp_px) if tp_px else None,

@@ -261,6 +261,7 @@ class OpenAlgoOrderRequest:
     spot_stop: Optional[float] = None
     option_stop: Optional[float] = None
     option_target: Optional[float] = None
+    breakout_level: Optional[float] = None
 
     def to_placeorder_payload(self, api_key: str) -> Dict[str, Any]:
         pt = self.pricetype.upper().strip()
@@ -337,6 +338,9 @@ def order_from_option_candidate(
     if spot_sl is None:
         spot_sl = getattr(cand, "spot_stop", None)
     setup_lbl = getattr(cand, "setup", None) or getattr(cand, "trigger", None)
+    brk_lvl = getattr(cand, "breakout_level", None)
+    if brk_lvl is None:
+        brk_lvl = getattr(cand, "donchian_20_high", None) or getattr(cand, "pdh", None)
     tagged_strat = (
         resolve_strategy_name(strategy, tier, exit_mode=exit_mode)
         if tag_by_tier
@@ -359,6 +363,7 @@ def order_from_option_candidate(
         spot_stop=spot_sl,
         option_stop=sl_px,
         option_target=tp_px,
+        breakout_level=float(brk_lvl) if brk_lvl is not None else None,
     )
 
 

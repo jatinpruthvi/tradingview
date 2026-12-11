@@ -102,7 +102,7 @@ class OptionFilterConfig:
     #: different rule: it now lives in the variant suite instead of being a silent
     #: default. See item 1.
     stop_mode: str = "midpoint_on_wide"
-    confirm_close: bool = False
+    confirm_close: bool = True
     min_entry_r: float = -0.25
     max_entry_r: float = 0.35
     min_strong_wall_dist_pct: float = 1.5
@@ -131,6 +131,8 @@ class OptionFilterConfig:
     losing_time_stop_fraction: float = 0.0
     block_opposing_wall_flow: bool = False
     block_counter_index_tape: bool = False
+    block_opposing_coa: bool = True
+    min_sector_rs_1d: Optional[float] = 0.0
     capital: float = 100_000.0
     risk_per_trade: float = 0.02
     max_premium_pct: float = 0.15
@@ -299,14 +301,14 @@ def _derive_wall_flow(side: int, ltp: Mapping[str, Any]) -> Optional[str]:
     pe_c = int(pe_chg or 0)
     if side > 0:
         if res_chg is not None and int(res_chg) < 0:
-            return "CALL_SHORT_COVERING" if (pe_c >= 0 or pe_c > ce_c) else "CALL_UNWINDING"
+            return "CALL_SHORT_COVERING" if pe_c >= 0 else "CALL_UNWINDING"
         if pe_c > 0 and pe_c > ce_c:
             return "PUT_SUPPORT_BUILD"
         if (res_chg is not None and int(res_chg) > 0) and ce_c > max(0, pe_c):
             return "CALL_WRITING_CAP"
         return "NEUTRAL"
     if sup_chg is not None and int(sup_chg) < 0:
-        return "PUT_SHORT_COVERING" if (ce_c >= 0 or ce_c > pe_c) else "PUT_UNWINDING"
+        return "PUT_SHORT_COVERING" if ce_c >= 0 else "PUT_UNWINDING"
     if ce_c > 0 and ce_c > pe_c:
         return "CALL_RESISTANCE_BUILD"
     if (sup_chg is not None and int(sup_chg) > 0) and pe_c > max(0, ce_c):
@@ -730,6 +732,17 @@ def evaluate_option_candidate(
 
     # Rule 2: LTP STRONG wall proximity veto (only when the wall lies ahead of spot)
     ltp = ltp or {}
+    coa_reg = str(ltp.get("coa_regime") or "").upper()
+    if side != 0 and cfg.block_opposing_coa:
+        if (side > 0 and coa_reg == "BEARISH") or (side < 0 and coa_reg == "BULLISH"):
+            vetoes.append(f"opposing_coa_regime({coa_reg})")
+    if side != 0 and cfg.min_sector_rs_1d is not None and sector_rs_1d is not None:
+        sec1d = float(sector_rs_1d)
+        min_sec = float(cfg.min_sector_rs_1d)
+        if side > 0 and sec1d < min_sec:
+            vetoes.append(f"lagging_intraday_sector({sec1d:+.2f}%<{min_sec:+.1f}%)")
+        elif side < 0 and sec1d > -min_sec:
+            vetoes.append(f"strong_intraday_sector_for_pe({sec1d:+.2f}%>{-min_sec:+.1f}%)")
     wall_flow = _derive_wall_flow(side, ltp)
     if side != 0 and cfg.block_opposing_wall_flow:
         if side > 0 and wall_flow == "CALL_WRITING_CAP":

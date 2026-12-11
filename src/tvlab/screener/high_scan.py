@@ -78,6 +78,11 @@ class HighFilterConfig:
     max_iv_rv_ratio: float = 1.15
     min_strong_wall_dist_pct: float = 2.0
     require_call_short_covering: bool = True
+    block_bearish_coa: bool = True
+    require_daily_breakout: bool = True
+    confirm_close: bool = True
+    block_counter_index_tape: bool = True
+    min_sector_rs_1d: Optional[float] = 0.0
     max_cost_pct_of_prem: float = 4.0
     stop_pct: float = 0.35
     target1_mult: float = 1.50   # +50% scale-out
@@ -143,7 +148,10 @@ class HighScanCandidate:
     feed_health: Optional[str] = None
     sector: Optional[str] = None
     sector_status: Optional[str] = None
+    sector_rs_1d: Optional[float] = None
     sector_rs_1w: Optional[float] = None
+    index_intraday_side: int = 0
+    index_net_writer_bias: Optional[int] = None
     news_tag: Optional[str] = None
     news_alert: Optional[str] = None
     approved: bool = False
@@ -293,7 +301,10 @@ def evaluate_high_candidate(
     feed_health: Optional[str] = None,
     sector: Optional[str] = None,
     sector_status: Optional[str] = None,
+    sector_rs_1d: Optional[float] = None,
     sector_rs_1w: Optional[float] = None,
+    index_intraday_side: int = 0,
+    index_net_writer_bias: Optional[int] = None,
     news_tag: Optional[str] = None,
     news_alert: Optional[str] = None,
 ) -> HighScanCandidate:
@@ -312,11 +323,22 @@ def evaluate_high_candidate(
 
     if trigger == "-" or not trigger:
         vetoes.append("no_breakout_trigger")
+    elif cfg.require_daily_breakout and not ("DONCHIAN" in trigger or "PDH" in trigger):
+        vetoes.append("orb_only_below_pdh")
 
     if traded_value_cr is not None and traded_value_cr < cfg.min_traded_value_cr:
         vetoes.append(f"low_spot_turnover({traded_value_cr:.1f}Cr<{cfg.min_traded_value_cr:.0f}Cr)")
 
     ltp_ctx = ltp or {}
+    if cfg.block_bearish_coa and str(ltp_ctx.get("coa_regime") or "").upper() == "BEARISH":
+        vetoes.append("bearish_coa_regime")
+    if cfg.min_sector_rs_1d is not None and sector_rs_1d is not None and float(sector_rs_1d) < float(cfg.min_sector_rs_1d):
+        vetoes.append(f"lagging_intraday_sector({float(sector_rs_1d):+.2f}%<{float(cfg.min_sector_rs_1d):+.1f}%)")
+    if cfg.block_counter_index_tape:
+        if index_intraday_side != 0 and index_intraday_side != 1:
+            vetoes.append(f"counter_index_intraday(idx={index_intraday_side:+d})")
+        if index_net_writer_bias is not None and index_net_writer_bias < 0:
+            vetoes.append(f"counter_index_writer_bias({index_net_writer_bias:+d})")
     wall_flow = _derive_wall_flow(1, ltp_ctx)
     if cfg.require_call_short_covering and wall_flow != "CALL_SHORT_COVERING":
         vetoes.append(f"no_call_short_covering({wall_flow or 'NONE'})")
@@ -457,7 +479,10 @@ def evaluate_high_candidate(
         feed_health=feed_health,
         sector=sector,
         sector_status=sector_status,
+        sector_rs_1d=round(float(sector_rs_1d), 2) if sector_rs_1d is not None else None,
         sector_rs_1w=sector_rs_1w,
+        index_intraday_side=int(index_intraday_side),
+        index_net_writer_bias=index_net_writer_bias,
         news_tag=news_tag,
         news_alert=news_alert,
         approved=approved,
@@ -493,6 +518,8 @@ def scan_high_momentum(
     sector_context: Optional[Mapping[str, Mapping[str, Any]]] = None,
     news_http: Optional[Any] = None,
     include_live_bar: bool = True,
+    index_intraday_side: Optional[int] = None,
+    index_net_writer_bias: Optional[int] = None,
 ) -> Tuple[List[HighScanCandidate], Dict[str, str]]:
     """Run the 2-stage ``-high`` option breakout scan across NSE F&O RS leaders."""
     rules = rules or HighFilterConfig()
@@ -600,8 +627,25 @@ def scan_high_momentum(
         "session_tz": "Asia/Kolkata",
         "exit_tod": "15:25",
         "min_range_pct": 0.005,
+        "confirm_close": rules.confirm_close,
         "allow_short": False,
     })
+
+    eff_idx_side = int(index_intraday_side) if index_intraday_side is not None else 0
+    if index_intraday_side is None and rules.block_counter_index_tape:
+        try:
+            idx_5m = st.ohlcv("^NSEI", "5m", use_cache=use_cache, source=source or "yahoo_chart")
+            if idx_5m is not None and not idx_5m.empty:
+                i_ist = idx_5m.index.tz_convert(IST) if idx_5m.index.tz is not None else idx_5m.index
+                i_day = i_ist.normalize().max()
+                i_today = idx_5m[i_ist.normalize() == i_day]
+                if len(i_today) >= 4:
+                    i_rhi = float(i_today["high"].iloc[:3].max())
+                    i_rlo = float(i_today["low"].iloc[:3].min())
+                    i_last = float(i_today["close"].iloc[-1])
+                    eff_idx_side = 1 if i_last > i_rhi else (-1 if i_last < i_rlo else 0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("high scan index intraday side skipped (%s)", exc)
 
     survivors: List[Dict[str, Any]] = []
     for sym in target_syms:
@@ -641,6 +685,7 @@ def scan_high_momentum(
         spot = meta.get("ltp") or float(df1d_full["close"].iloc[-1])
         rv20_pct = 25.0
         orb_break = False
+        or_low: Optional[float] = None
 
         if df5 is not None and not df5.empty:
             idx_ist = df5.index.tz_convert(IST) if df5.index.tz is not None else df5.index
@@ -661,6 +706,7 @@ def scan_high_momentum(
                     today_sig = sig_df[idx_ist.normalize() == latest_day]
                     if (today_sig["signal"] > 0).any() and spot > float(dft["high"].iloc[:3].max()):
                         orb_break = True
+                        or_low = round(float(dft["low"].iloc[:3].min()), 2)
                 except Exception:  # noqa: BLE001
                     pass
         else:
@@ -682,6 +728,9 @@ def scan_high_momentum(
         if not explicit_mode and trigger == "-":
             continue
 
+        base_stop = max(low10, round(pdc * 0.96, 2))
+        spot_stop = max(base_stop, or_low) if (orb_break and or_low is not None and 0 < or_low < spot) else base_stop
+
         survivors.append({
             "symbol": sym,
             "as_of_ist": as_of_ist,
@@ -693,7 +742,7 @@ def scan_high_momentum(
             "mom_125_5_pct": mom_val,
             "trigger": trigger,
             "donchian_20_high": don20_hi,
-            "spot_stop": max(low10, round(pdc * 0.96, 2)),
+            "spot_stop": spot_stop,
             "rv20_pct": rv20_pct,
         })
 
@@ -760,7 +809,10 @@ def scan_high_momentum(
             feed_health=feed_state,
             sector=sec_info.get("sector"),
             sector_status=sec_info.get("sector_status"),
+            sector_rs_1d=sec_info.get("sector_rs_1d"),
             sector_rs_1w=sec_info.get("sector_rs_1w"),
+            index_intraday_side=eff_idx_side,
+            index_net_writer_bias=index_net_writer_bias,
         )
         if rules.include_news and (cand.approved or cand.wall_flow == "CALL_SHORT_COVERING"):
             try:

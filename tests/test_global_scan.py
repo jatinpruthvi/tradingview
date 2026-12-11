@@ -237,3 +237,63 @@ def test_run_global_scan_unifies_scanners_and_cli(tmp_path, monkeypatch):
     res_strong_empty = runner.invoke(cli, ["approved", "--cached", "--no-log", "--strong-only"])
     assert res_strong_empty.exit_code == 0, res_strong_empty.output
     assert "No approved stocks passed all filters right now." in res_strong_empty.output
+
+
+def test_global_scan_forwards_index_tape_to_high_scan(monkeypatch, tmp_path):
+    today = date(2026, 12, 2)
+    expiry = (today + timedelta(days=20)).strftime("%d-%b-%Y")
+
+    def fetcher(url, timeout):
+        if "contract-info" in url:
+            return json.dumps({"expiryDates": [expiry]}).encode()
+        return json.dumps({
+            "records": {
+                "underlyingValue": 26000.0,
+                "data": [
+                    {"strikePrice": 26000.0,
+                     "CE": {"openInterest": 9000, "changeinOpenInterest": 2500, "totalTradedVolume": 7000, "lastPrice": 150.0},
+                     "PE": {"openInterest": 4000, "changeinOpenInterest": 500, "totalTradedVolume": 4000, "lastPrice": 140.0}},
+                ],
+            }
+        }).encode()
+
+    idx_5 = pd.date_range("2026-12-02 09:15", periods=5, freq="5min", tz=IST)
+    idx_d = pd.bdate_range("2026-03-01", periods=80, tz=IST)
+    bear_5 = pd.DataFrame({
+        "open": [26000.0] * 5, "high": [26020.0] * 5, "low": [25980.0] * 3 + [25920.0] * 2,
+        "close": [26000.0] * 3 + [25930.0] * 2, "volume": [10_000.0] * 5,
+    }, index=idx_5)
+    df1 = pd.DataFrame({
+        "open": [26000.0] * 80, "high": [26050.0] * 80, "low": [25950.0] * 80,
+        "close": [26000.0] * 80, "volume": [1_000_000.0] * 80,
+    }, index=idx_d)
+
+    class StubStore:
+        def ohlcv(self, sym, tf, **kw):
+            return bear_5 if tf == "5m" else df1
+
+    captured = {}
+
+    def fake_high(*a, **kw):
+        captured["index_intraday_side"] = kw.get("index_intraday_side")
+        captured["index_net_writer_bias"] = kw.get("index_net_writer_bias")
+        return [], {}
+
+    monkeypatch.setattr(gscan, "scan_high_momentum", fake_high)
+    wl_path = tmp_path / "weekly.json"
+    wl_path.write_text(json.dumps({
+        "as_of_date": today.isoformat(), "valid_until": (today + timedelta(days=7)).isoformat(),
+        "total_symbols": 1, "passed_count": 0, "passed": [],
+    }), encoding="utf-8")
+
+    run_global_scan(
+        load_config("indian_equities", "intraday"),
+        load_config("indian_equities", "position"),
+        store=StubStore(),
+        http=ChainHttp(fetcher=fetcher, delay=0),
+        option_symbols=["NIFTY"],
+        watchlist_path=wl_path,
+        now_ist=datetime(2026, 12, 2, 10, 0, tzinfo=IST),
+    )
+    assert captured["index_net_writer_bias"] == -2000
+    assert captured["index_intraday_side"] == -1

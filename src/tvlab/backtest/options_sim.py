@@ -520,6 +520,16 @@ class OptionSimConfig:
     #: sells ``partial_tp_fraction`` of contracts and moves remainder to breakeven.
     partial_tp_gain_pct: float = 0.0
     partial_tp_fraction: float = 0.50
+    #: Pending-order entry and wall-clock hold parity controls (defaults preserve
+    #: existing next-open backtests).
+    entry_style: str = "next_open"             # "next_open" | "market" | "limit_at_signal"
+    entry_limit_offset_bps: float = 0.0
+    entry_timeout_bars: Optional[int] = None
+    entry_timeout_min: Optional[float] = None
+    entry_fill_assumption: str = "cross"       # "cross" | "touch"
+    max_hold_min: Optional[float] = None
+    max_total_idea_age_min: Optional[float] = None
+    force_flat_tod: Optional[str] = None       # IST "HH:MM" hard flatten/cancel
 
 
 @dataclass
@@ -561,6 +571,7 @@ def simulate_options(
     prev_deliv, prev_deliv_q = causal_prev_delivery(df, daily_df=daily_df)
     sess_horizons = _session_horizon_bars(times, exit_sig, fallback=opt_cfg.default_eod_horizon_bars)
     entry_cutoff = _tod_minutes(opt_cfg.max_entry_tod) if opt_cfg.max_entry_tod is not None else None
+    force_flat_cutoff = _tod_minutes(opt_cfg.force_flat_tod) if opt_cfg.force_flat_tod is not None else None
     session_days = _ist_session_dates(times)
     # A time-of-day cutoff only means something when there is more than one bar
     # per session; daily bars must never be blocked by a clock rule.
@@ -586,6 +597,8 @@ def simulate_options(
     rv_entry = 0.18
     t_entry_yrs = opt_cfg.dte_days / 365.0
     entry_i = -1
+    signal_i = -1
+    pending: Optional[Dict[str, Any]] = None
     entry_opt_px = 0.0
     entry_spot = 0.0
     und_stop = np.nan
@@ -806,11 +819,23 @@ def simulate_options(
                         exit_opt, reason = prem_tgt_px, "premium_target"
 
             # 3. Session exit, asymmetric losing/vol time stop, or full time stop
-            if exit_opt is None and exit_sig[i] > 0:
+            force_flat_hit = (
+                intraday and force_flat_cutoff is not None
+                and _ist_clock(times[i])[0] >= force_flat_cutoff
+            )
+            if exit_opt is None and (exit_sig[i] > 0 or force_flat_hit):
                 exit_opt, reason = mark_px, "session_exit"
             bars_held = i - entry_i
+            elapsed_fill_min = max(0.0, (times[i] - times[entry_i]).total_seconds() / 60.0)
+            elapsed_total_min = (
+                max(0.0, (times[i] - times[signal_i]).total_seconds() / 60.0)
+                if signal_i >= 0 else elapsed_fill_min
+            )
             horizon = opt_cfg.max_hold_bars if opt_cfg.max_hold_bars is not None else entry_horizon
-            elapsed_frac = bars_held / max(int(horizon), 1)
+            if opt_cfg.max_hold_bars is None and opt_cfg.max_hold_min is not None and opt_cfg.max_hold_min > 0:
+                elapsed_frac = elapsed_fill_min / float(opt_cfg.max_hold_min)
+            else:
+                elapsed_frac = bars_held / max(int(horizon), 1)
             if (
                 exit_opt is None
                 and opt_cfg.losing_time_stop_fraction > 0
@@ -830,7 +855,13 @@ def simulate_options(
                 delta_now = abs(_position_greeks(c[i], strike, short_strike, t_rem, iv_entry, side, opt_cfg.rate)["delta"])
                 if (prem_tgt_px - mark_px) > 1.5 * delta_now * exp_spot_move:
                     exit_opt, reason = mark_px, "vol_time_stop"
-            if exit_opt is None and opt_cfg.max_hold_bars is not None and bars_held >= opt_cfg.max_hold_bars:
+            hit_bar_cap = opt_cfg.max_hold_bars is not None and bars_held >= opt_cfg.max_hold_bars
+            hit_wall_cap = opt_cfg.max_hold_min is not None and elapsed_fill_min >= opt_cfg.max_hold_min
+            hit_total_cap = (
+                opt_cfg.max_total_idea_age_min is not None
+                and elapsed_total_min >= opt_cfg.max_total_idea_age_min
+            )
+            if exit_opt is None and (hit_bar_cap or hit_wall_cap or hit_total_cap):
                 exit_opt, reason = mark_px, "time_exit"
 
             attr_spot = c[i]
@@ -881,20 +912,168 @@ def simulate_options(
         else:
             eq_arr[i] = cash
 
-        # ---- open new option trade ----------------------------------------
-        if not in_pos and i > 0 and not exit_sig[i]:
+        # ---- open new option trade (or resolve pending limit entry) -------
+        def _commit_entry(
+            bar_i: int,
+            sig_idx_in: int,
+            want_side_in: int,
+            k_in: float,
+            k_short_in: Optional[float],
+            t_yrs_in: float,
+            iv_in: float,
+            rv_in: float,
+            spot_in_px: float,
+            fair_opt_px: float,
+            long_fair_px: float,
+            short_fair_px: float,
+            fill_in_px: float,
+            d_val_in: float,
+            size_mult_in: float,
+            risk_dollars_in: float,
+        ) -> bool:
+            nonlocal cash, in_pos, side, strike, short_strike, iv_entry, rv_entry
+            nonlocal entry_i, signal_i, entry_opt_px, entry_spot, und_stop, contracts
+            nonlocal entry_fee, entry_eq, delta_entry, entry_horizon, entry_deliv
+            nonlocal entry_size_mult, prev_spot, prev_t_rem, delta_pnl, gamma_pnl
+            nonlocal theta_pnl, vega_pnl, entry_slip, best_opt_px, active_prem_stop, partial_done
+            nonlocal delta_entry  # already declared above
+
+            delta_tmp = _position_greeks(
+                spot_in_px, k_in, k_short_in, t_yrs_in, iv_in, want_side_in, opt_cfg.rate,
+            )["delta"]
+            stop_pct_in = (
+                premium_stop_pct_for_delta(
+                    abs(delta_tmp), base_pct=opt_cfg.premium_stop_pct, ref_delta=opt_cfg.target_delta,
+                )
+                if (opt_cfg.moneyness_aware_stop and np.isfinite(delta_tmp) and abs(delta_tmp) > 0)
+                else opt_cfg.premium_stop_pct
+            )
+            prem_budget = min(
+                risk_dollars_in / max(stop_pct_in, 0.05),
+                eq_arr[bar_i] * opt_cfg.max_premium_pct,
+            )
+            if use_lots:
+                lots = int(math.floor(prem_budget / fill_in_px / lot_step)) if fill_in_px > 0 else 0
+                if lots < 1:
+                    _bump("below_one_lot")
+                    return False
+                qty = float(lots * lot_step)
+            else:
+                qty = prem_budget / fill_in_px if fill_in_px > 0 else 0.0
+            if qty <= 0:
+                _bump("zero_size")
+                return False
+            cost = qty * fill_in_px
+            if cost_calc is not None:
+                if k_short_in is None:
+                    fee_in = cost_calc.buy_cost(cost).total
+                else:
+                    fee_in = (
+                        cost_calc.buy_cost(qty * long_fair_px * (1.0 + slip_rate)).total
+                        + cost_calc.sell_cost(qty * short_fair_px * max(0.0, 1.0 - slip_rate)).total
+                    )
+            else:
+                if k_short_in is None:
+                    fee_in = cost * fee_rate
+                else:
+                    fee_in = qty * (
+                        long_fair_px * (1.0 + slip_rate) + short_fair_px * max(0.0, 1.0 - slip_rate)
+                    ) * fee_rate
+            if cost + fee_in > cash:
+                _bump("insufficient_cash")
+                return False
+
+            cash -= cost + fee_in
+            in_pos = True
+            side = want_side_in
+            strike = k_in
+            short_strike = k_short_in
+            iv_entry = iv_in
+            rv_entry = rv_in
+            entry_i = bar_i
+            signal_i = sig_idx_in
+            entry_opt_px = fill_in_px
+            entry_spot = spot_in_px
+            und_stop = float(stop_in[sig_idx_in])
+            contracts = qty
+            entry_fee = fee_in
+            entry_eq = eq_arr[bar_i]
+            delta_entry = delta_tmp
+            entry_horizon = int(sess_horizons[bar_i])
+            entry_deliv = float(d_val_in) if np.isfinite(d_val_in) else float("nan")
+            entry_size_mult = size_mult_in
+            prev_spot = spot_in_px
+            prev_t_rem = t_yrs_in
+            delta_pnl = 0.0
+            gamma_pnl = 0.0
+            theta_pnl = 0.0
+            vega_pnl = 0.0
+            entry_slip = qty * (fill_in_px - fair_opt_px)
+            best_opt_px = fill_in_px
+            active_prem_stop = fill_in_px * (1.0 - _stop_pct())
+            partial_done = False
+            return True
+
+        def _try_fill_pending(bar_i: int, pend: Dict[str, Any]) -> str:
+            pend_bars = bar_i - pend["placed_i"]
+            pend_min = max(0.0, (times[bar_i] - times[pend["sig_idx"]]).total_seconds() / 60.0)
+            flat_now = intraday and force_flat_cutoff is not None and _ist_clock(times[bar_i])[0] >= force_flat_cutoff
+            if (
+                exit_sig[bar_i] > 0
+                or flat_now
+                or (opt_cfg.entry_timeout_bars is not None and pend_bars > opt_cfg.entry_timeout_bars)
+                or (opt_cfg.entry_timeout_min is not None and pend_min > opt_cfg.entry_timeout_min)
+            ):
+                _bump("entry_timeout")
+                return "expired"
+            t_rem_p = max(
+                1e-7,
+                pend["t_entry_yrs"] - max(0.0, (times[bar_i] - times[pend["sig_idx"]]).total_seconds() / 86400.0) / 365.0,
+            )
+            open_p, ol_p, os_p = _position_px(
+                o[bar_i], pend["k"], pend["k_short"], t_rem_p, pend["iv"], pend["side"], opt_cfg.rate,
+            )
+            adv_spot = l[bar_i] if pend["side"] > 0 else h[bar_i]
+            adv_p, al_p, as_p = _position_px(
+                adv_spot, pend["k"], pend["k_short"], t_rem_p, pend["iv"], pend["side"], opt_cfg.rate,
+            )
+            lim_px = pend["limit_px"]
+            gap_hit = open_p <= lim_px
+            touch_hit = (adv_p <= lim_px) if opt_cfg.entry_fill_assumption == "touch" else (adv_p < lim_px)
+            if not (gap_hit or touch_hit):
+                return "waiting"
+            fill_spot = o[bar_i] if gap_hit else adv_spot
+            fill_fair = open_p if gap_hit else lim_px
+            fill_px = (open_p * (1.0 + slip_rate) if gap_hit else lim_px)
+            l_f = ol_p if gap_hit else al_p
+            s_f = os_p if gap_hit else as_p
+            ok_in = _commit_entry(
+                bar_i, pend["sig_idx"], pend["side"], pend["k"], pend["k_short"],
+                t_rem_p, pend["iv"], pend["rv_now"], fill_spot, fill_fair, l_f, s_f,
+                fill_px, pend["d_val"], pend["size_mult"], pend["risk_dollars"],
+            )
+            return "filled" if ok_in else "expired"
+
+        if not in_pos and i > 0 and pending is not None:
+            status = _try_fill_pending(i, pending)
+            if status in ("filled", "expired"):
+                pending = None
+
+        if not in_pos and pending is None and i > 0 and not exit_sig[i]:
             sig_idx = i - 1 if next_open else i
             want = 0.0 if (next_open and exit_sig[i - 1]) else sig[sig_idx]
             if want != 0:
-                if (intraday and entry_cutoff is not None) or opt_cfg.avoid_expiry_weekday is not None:
-                    sig_minutes, sig_weekday = _ist_clock(times[sig_idx])
-                    if intraday and entry_cutoff is not None and sig_minutes >= entry_cutoff:
-                        _bump("late_entry_tod")
-                        continue
-                    if (opt_cfg.avoid_expiry_weekday is not None
-                            and sig_weekday == int(opt_cfg.avoid_expiry_weekday)):
-                        _bump("expiry_weekday")
-                        continue
+                sig_minutes, sig_weekday = _ist_clock(times[sig_idx])
+                if intraday and entry_cutoff is not None and sig_minutes >= entry_cutoff:
+                    _bump("late_entry_tod")
+                    continue
+                if intraday and force_flat_cutoff is not None and sig_minutes >= force_flat_cutoff:
+                    _bump("late_entry_tod")
+                    continue
+                if (opt_cfg.avoid_expiry_weekday is not None
+                        and sig_weekday == int(opt_cfg.avoid_expiry_weekday)):
+                    _bump("expiry_weekday")
+                    continue
                 d_val = prev_deliv[sig_idx]
                 dq_val = prev_deliv_q[sig_idx]
                 if opt_cfg.max_prev_delivery_pct is not None and np.isfinite(d_val) and d_val > opt_cfg.max_prev_delivery_pct:
@@ -907,9 +1086,6 @@ def simulate_options(
                 want_side = int(np.sign(want))
                 spot_in = o[i] if next_open else c[i]
                 if opt_cfg.enforce_stop_distance_bounds and opt_cfg.use_underlying_stop:
-                    # Carry the risk mandate into the option study: the same
-                    # absurd-tight / absurd-wide stops the spot sizer rejects must
-                    # not be sized here. A missing stop is not a distance to bound.
                     stop_px = float(stop_in[sig_idx])
                     if np.isfinite(stop_px) and stop_px > 0 and spot_in > 0:
                         dist_pct = abs(spot_in - stop_px) / spot_in
@@ -929,12 +1105,6 @@ def simulate_options(
                     continue
                 rv_rank: Optional[float] = None
                 if opt_cfg.max_rv_pctile is not None or opt_cfg.vol_regime_sizing:
-                    # Vol-regime rank shared by the S1 gate and S5 sizing: the
-                    # option premium is markup-adjusted RV, so buying only when the
-                    # expected move is cheap relative to its own history is the same
-                    # rank as ``rv20`` within raw RV history (the markup is a
-                    # constant over time). Off unless configured; the absolute
-                    # ceiling above is the hard backstop.
                     hist_rv = _trailing_rv_history(rv_arr, times, sig_idx, opt_cfg.rv_pctile_window)
                     rv_rank = rv_percentile(rv_now, hist_rv)
                 if (opt_cfg.max_rv_pctile is not None and rv_rank is not None
@@ -944,9 +1114,6 @@ def simulate_options(
                 iv = rv_now * opt_cfg.iv_rv_markup
                 dte_days = opt_cfg.dte_days
                 if opt_cfg.dynamic_dte:
-                    # The option's lifetime is a function of this trade's own risk:
-                    # expected move over the DTE must cover the stop with a safety
-                    # factor, and the strike follows from delta x DTE together.
                     stop_px = float(stop_in[sig_idx])
                     risk_dist = abs(spot_in - stop_px)
                     dte_days = select_dte(
@@ -954,33 +1121,22 @@ def simulate_options(
                         safety=1.5, min_dte=opt_cfg.dte_min_days, max_dte=opt_cfg.dte_max_days,
                     )
                     t_entry_yrs = dte_days / 365.0
-                k = strike_for_delta(spot_in, t_entry_yrs, iv, opt_cfg.target_delta, want_side, opt_cfg.rate)
+
+                ref_spot = c[sig_idx] if opt_cfg.entry_style == "limit_at_signal" else spot_in
+                k = strike_for_delta(ref_spot, t_entry_yrs, iv, opt_cfg.target_delta, want_side, opt_cfg.rate)
                 k_short: Optional[float] = None
                 if opt_cfg.short_delta is not None:
                     if not (0.0 < float(opt_cfg.short_delta) < float(opt_cfg.target_delta)):
                         _bump("invalid_spread_strikes")
                         continue
                     k_short = strike_for_delta(
-                        spot_in, t_entry_yrs, iv, float(opt_cfg.short_delta), want_side, opt_cfg.rate,
+                        ref_spot, t_entry_yrs, iv, float(opt_cfg.short_delta), want_side, opt_cfg.rate,
                     )
                     valid_wing = (want_side > 0 and k_short > k) or (want_side < 0 and k_short < k)
                     if not valid_wing:
                         _bump("invalid_spread_strikes")
                         continue
-                fair_opt, long_fair, short_fair = _position_px(
-                    spot_in, k, k_short, t_entry_yrs, iv, want_side, opt_cfg.rate,
-                )
-                if fair_opt < opt_cfg.min_premium:
-                    _bump("premium_too_small")
-                    continue
-                fill_in = (
-                    fair_opt * (1.0 + slip_rate)
-                    if k_short is None
-                    else fair_opt + (long_fair + short_fair) * slip_rate
-                )
-                # Size by premium-at-risk, capped by max_premium_pct of equity.
-                # Vol-regime sizing scales the risk budget only; the premium cap
-                # below remains the hard mandate.
+
                 risk_dollars = eq_arr[i] * risk_pct
                 size_mult = 1.0
                 if opt_cfg.vol_regime_sizing:
@@ -988,71 +1144,48 @@ def simulate_options(
                         rv_rank, min_mult=opt_cfg.vol_size_min, max_mult=opt_cfg.vol_size_max,
                     )
                     risk_dollars *= size_mult
-                prem_budget = min(
-                    risk_dollars / max(_stop_pct(), 0.05),
-                    eq_arr[i] * opt_cfg.max_premium_pct,
-                )
-                if use_lots:
-                    lots = int(math.floor(prem_budget / fill_in / lot_step)) if fill_in > 0 else 0
-                    if lots < 1:
-                        _bump("below_one_lot")
-                        continue
-                    qty = float(lots * lot_step)
-                else:
-                    qty = prem_budget / fill_in if fill_in > 0 else 0.0
-                if qty <= 0:
-                    _bump("zero_size")
-                    continue
-                cost = qty * fill_in
-                if cost_calc is not None:
-                    if k_short is None:
-                        fee_in = cost_calc.buy_cost(cost).total
-                    else:
-                        fee_in = (
-                            cost_calc.buy_cost(qty * long_fair * (1.0 + slip_rate)).total
-                            + cost_calc.sell_cost(qty * short_fair * max(0.0, 1.0 - slip_rate)).total
-                        )
-                else:
-                    if k_short is None:
-                        fee_in = cost * fee_rate
-                    else:
-                        fee_in = qty * (
-                            long_fair * (1.0 + slip_rate) + short_fair * max(0.0, 1.0 - slip_rate)
-                        ) * fee_rate
-                if cost + fee_in > cash:
-                    _bump("insufficient_cash")
-                    continue
 
-                cash -= cost + fee_in
-                in_pos = True
-                side = want_side
-                strike = k
-                short_strike = k_short
-                iv_entry = iv
-                rv_entry = rv_now
-                entry_i = i
-                entry_opt_px = fill_in
-                entry_spot = spot_in
-                und_stop = float(stop_in[sig_idx])
-                contracts = qty
-                entry_fee = fee_in
-                entry_eq = eq_arr[i]
-                delta_entry = _position_greeks(
-                    spot_in, k, k_short, t_entry_yrs, iv, side, opt_cfg.rate,
-                )["delta"]
-                entry_horizon = int(sess_horizons[i])
-                entry_deliv = float(d_val) if np.isfinite(d_val) else float("nan")
-                entry_size_mult = size_mult
-                prev_spot = spot_in
-                prev_t_rem = t_entry_yrs
-                delta_pnl = 0.0
-                gamma_pnl = 0.0
-                theta_pnl = 0.0
-                vega_pnl = 0.0
-                entry_slip = qty * (fill_in - fair_opt)
-                best_opt_px = fill_in
-                active_prem_stop = fill_in * (1.0 - _stop_pct())
-                partial_done = False
+                if opt_cfg.entry_style == "limit_at_signal":
+                    sig_fair, _, _ = _position_px(
+                        c[sig_idx], k, k_short, t_entry_yrs, iv, want_side, opt_cfg.rate,
+                    )
+                    lim_px = sig_fair * (1.0 - opt_cfg.entry_limit_offset_bps / 1e4)
+                    if lim_px < opt_cfg.min_premium:
+                        _bump("premium_too_small")
+                        continue
+                    pend = {
+                        "placed_i": i,
+                        "sig_idx": sig_idx,
+                        "side": want_side,
+                        "k": k,
+                        "k_short": k_short,
+                        "t_entry_yrs": t_entry_yrs,
+                        "iv": iv,
+                        "rv_now": rv_now,
+                        "limit_px": lim_px,
+                        "d_val": d_val,
+                        "size_mult": size_mult,
+                        "risk_dollars": risk_dollars,
+                    }
+                    if _try_fill_pending(i, pend) == "waiting":
+                        pending = pend
+                else:
+                    fair_opt, long_fair, short_fair = _position_px(
+                        spot_in, k, k_short, t_entry_yrs, iv, want_side, opt_cfg.rate,
+                    )
+                    if fair_opt < opt_cfg.min_premium:
+                        _bump("premium_too_small")
+                        continue
+                    fill_in = (
+                        fair_opt * (1.0 + slip_rate)
+                        if k_short is None
+                        else fair_opt + (long_fair + short_fair) * slip_rate
+                    )
+                    _commit_entry(
+                        i, sig_idx, want_side, k, k_short, t_entry_yrs, iv, rv_now,
+                        spot_in, fair_opt, long_fair, short_fair, fill_in,
+                        d_val, size_mult, risk_dollars,
+                    )
 
     if in_pos:
         t_rem = _remaining_t(n - 1)

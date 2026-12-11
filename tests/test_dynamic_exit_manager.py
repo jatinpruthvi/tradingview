@@ -256,6 +256,52 @@ def test_exit_manager_pe_spot_stop_time_stop_and_static_mode():
     assert ev_tm[0]["reason"] == "TIME_STOP"
 
 
+def test_exit_manager_failed_breakout_and_orb_time_stop():
+    t0 = datetime(2026, 12, 11, 10, 20, tzinfo=IST)
+    mgr = PositionExitManager(ExitPolicyConfig(mode="dynamic"))
+    req = OpenAlgoOrderRequest(
+        symbol="COFORGE29DEC262260CE", exchange="NFO", action="BUY", quantity=300,
+        price=67.0, strategy="tvlab_high", underlying="COFORGE", setup="ORB",
+        spot_stop=2221.2, option_stop=43.55, option_target=100.5,
+        breakout_level=2251.9,
+    )
+    mgr.register_order(req, spot_entry=2255.3, opened_at=t0, lot_size=300)
+
+    # Spot falls back below breakout_level (2251.9 * 0.9985 = 2248.52) while option is red -> FAILED_BREAKOUT
+    ev_fb = mgr.sync_and_evaluate(
+        None,
+        spot_prices={"COFORGE": 2241.0},
+        option_ltps={"COFORGE29DEC262260CE": 59.85},
+        now_ist=t0 + timedelta(minutes=25),
+        dry_run=True,
+    )
+    assert len(ev_fb) == 1
+    assert ev_fb[0]["reason"] == "FAILED_BREAKOUT"
+
+    # Passive entry below breakout_level that never reclaimed breakout_level does NOT trigger FAILED_BREAKOUT,
+    # and ORB position triggers earlier orb_time_stop_min (45m) while losing
+    mgr2 = PositionExitManager(ExitPolicyConfig(mode="dynamic", time_stop_min=90.0, orb_time_stop_min=45.0))
+    mgr2.register_order(req, spot_entry=2249.0, opened_at=t0, lot_size=300)
+    ev_hold = mgr2.sync_and_evaluate(
+        None,
+        spot_prices={"COFORGE": 2247.0},
+        option_ltps={"COFORGE29DEC262260CE": 64.0},
+        now_ist=t0 + timedelta(minutes=20),
+        dry_run=True,
+    )
+    assert ev_hold == []
+
+    ev_orb_ts = mgr2.sync_and_evaluate(
+        None,
+        spot_prices={"COFORGE": 2248.0},
+        option_ltps={"COFORGE29DEC262260CE": 63.0},
+        now_ist=t0 + timedelta(minutes=46),
+        dry_run=True,
+    )
+    assert len(ev_orb_ts) == 1
+    assert ev_orb_ts[0]["reason"] == "TIME_STOP"
+
+
 def test_watch_session_monitors_dynamic_sl_into_no_new_entries_window():
     placed = []
     pos_book = []
@@ -356,3 +402,77 @@ def test_cli_paper_watch_help_exposes_exit_mode():
     assert "--exit-mode" in res.output
     assert "--breakeven-pct" in res.output
     assert "--trail-pct" in res.output
+
+
+def test_exit_manager_hard_time_stop_total_idea_age_and_soft_stop():
+    t_order = datetime(2026, 12, 11, 10, 0, tzinfo=IST)
+    t_fill = datetime(2026, 12, 11, 10, 20, tzinfo=IST)
+
+    # 1. hard_time_stop=True force-exits even a WINNING position at 30 min from fill
+    mgr_win = PositionExitManager(
+        ExitPolicyConfig(
+            mode="dynamic",
+            time_stop_min=30.0,
+            hard_time_stop=True,
+            breakeven_at_gain_pct=0.50,
+            trail_after_gain_pct=0.80,
+        )
+    )
+    req = OpenAlgoOrderRequest(
+        symbol="NIFTY15DEC2625700CE", exchange="NFO", action="BUY", quantity=75,
+        price=100.0, strategy="tvlab_scalp", underlying="NIFTY", setup="VWAP_PULLBACK",
+        spot_stop=25650.0, option_stop=70.0, option_target=200.0,
+    )
+    tp = mgr_win.register_order(req, fill_price=100.0, spot_entry=25700.0, opened_at=t_order, lot_size=75)
+    tp.filled_at_iso = t_order.isoformat(timespec="seconds")
+
+    # Still winning (+15%) at 30m -> must exit with TIME_STOP when hard_time_stop=True
+    ev_win = mgr_win.sync_and_evaluate(
+        None, spot_prices={"NIFTY": 25730.0}, option_ltps={"NIFTY15DEC2625700CE": 115.0},
+        now_ist=t_order + timedelta(minutes=30), dry_run=True,
+    )
+    assert len(ev_win) == 1
+    assert ev_win[0]["reason"] == "TIME_STOP"
+
+    # 2. max_total_idea_age_min=35.0 caps hold when order filled late (waited 20m, only 15m left)
+    mgr_tot = PositionExitManager(
+        ExitPolicyConfig(
+            mode="dynamic",
+            time_stop_min=30.0,
+            hard_time_stop=True,
+            max_total_idea_age_min=35.0,
+        )
+    )
+    tp2 = mgr_tot.register_order(req, fill_price=100.0, spot_entry=25700.0, opened_at=t_order, lot_size=75)
+    tp2.filled_at_iso = t_fill.isoformat(timespec="seconds")
+
+    # At 10:34 (14m after fill, 34m total) -> still open
+    assert mgr_tot.sync_and_evaluate(
+        None, spot_prices={"NIFTY": 25720.0}, option_ltps={"NIFTY15DEC2625700CE": 110.0},
+        now_ist=t_order + timedelta(minutes=34), dry_run=True,
+    ) == []
+    # At 10:35 (15m after fill, 35m total from opened_at) -> forced TIME_STOP
+    ev_tot = mgr_tot.sync_and_evaluate(
+        None, spot_prices={"NIFTY": 25720.0}, option_ltps={"NIFTY15DEC2625700CE": 110.0},
+        now_ist=t_order + timedelta(minutes=35), dry_run=True,
+    )
+    assert len(ev_tot) == 1
+    assert ev_tot[0]["reason"] == "TIME_STOP"
+
+    # 3. soft_time_stop_min=15.0 exits a losing trade early before 30m hard cap
+    mgr_soft = PositionExitManager(
+        ExitPolicyConfig(
+            mode="dynamic",
+            time_stop_min=30.0,
+            hard_time_stop=True,
+            soft_time_stop_min=15.0,
+        )
+    )
+    tp3 = mgr_soft.register_order(req, fill_price=100.0, spot_entry=25700.0, opened_at=t_order, lot_size=75)
+    tp3.filled_at_iso = t_order.isoformat(timespec="seconds")
+    ev_soft = mgr_soft.sync_and_evaluate(
+        None, spot_prices={"NIFTY": 25690.0}, option_ltps={"NIFTY15DEC2625700CE": 92.0},
+        now_ist=t_order + timedelta(minutes=15), dry_run=True,
+    )
+    assert len(ev_soft) == 1
+    assert ev_soft[0]["reason"] == "LOSING_TIME_STOP"

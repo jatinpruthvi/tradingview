@@ -1,0 +1,74 @@
+# Canonical 30-Minute NSE Index Options Scalping Preset & Tournament Spec
+# Spec: docs/superpowers/specs/2026-12-11-nse-index-scalp-30m-design.md
+
+lifecycle:
+  signal_ttl_bars: 1
+  entry_timeout_min: 5.0
+  max_position_age_min: 30.0
+  max_hold_bars: 6
+  hard_time_stop: true
+  max_total_idea_age_min: 35.0
+  soft_time_stop_min: 15.0
+  mode: dynamic
+  no_entry_before_ist: "09:20"
+  no_entry_after_ist: "14:40"
+  force_flat_at_ist: "15:10"
+
+risk:
+  initial_capital: 200000.0
+  max_open_positions: 1
+  cooldown_bars_after_loss: 2
+  max_entries_per_day: 4
+  max_consecutive_losses_per_day: 2
+  daily_loss_limit_pct: 0.015
+  daily_loss_limit_inr: 3000.0
+  risk_per_trade: 0.02
+  max_premium_pct: 0.25
+  discrete_lots: true
+  lot_sizes:
+    NIFTY: 75
+    BANKNIFTY: 30
+
+exit_policy:
+  mode: dynamic
+  time_stop_min: 30.0
+  orb_time_stop_min: 30.0
+  hard_time_stop: true
+  max_total_idea_age_min: 35.0
+  soft_time_stop_min: 15.0
+  keep_hard_target_in_dynamic: true
+  failed_breakout_stop: false
+  breakeven_at_gain_pct: 0.20
+  breakeven_buffer_pct: 0.02
+  trail_after_gain_pct: 0.35
+  trail_drawdown_pct: 0.15
+  partial_tp_gain_pct: 0.35
+  partial_tp_fraction: 0.50
+  entry_timeout_min: 5.0
+
+tournament:
+  symbols:
+    NIFTY: "^NSEI"
+    BANKNIFTY: "^NSEBANK"
+  timeframe: "5m"
+  bias_timeframe: "1h"
+  strategies:
+    - scalp_vwap_pullback
+    - scalp_sweep_reclaim
+    - scalp_bb_squeeze
+    - scalp_orb_30m
+  entry_styles:
+    scalp_vwap_pullback: limit_at_signal
+    scalp_sweep_reclaim: limit_at_signal
+    scalp_bb_squeeze: market
+    scalp_orb_30m: market
+  entry_limit_offset_bps: 50.0
+  entry_fill_assumption: cross
+  entry_timeouts: [5.0, 30.0]
+  target_deltas: [0.50, 0.55, 0.65]
+  dtes: [2.0, 4.0]
+  sl_grid: [0.25, 0.30]
+  tp_grid: [1.35, 1.50, null]
+  spread_stress_bps: [15.0, 25.0, 35.0]
+  iv_rv_markup: 1.05
+  use_rupee_costs: true

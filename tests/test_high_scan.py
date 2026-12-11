@@ -170,6 +170,31 @@ def test_evaluate_high_candidate_rules_and_targets():
     assert low_rs.approved is False
     assert any("rs_below_90" in v for v in low_rs.vetoes)
 
+    # BEARISH COA, ORB-only below PDH, and lagging intraday 1D sector RS are vetoed
+    bearish_coa = evaluate_high_candidate(
+        symbol="COFORGE", as_of_ist="10:20", spot=11410.0, prev_close=11049.0,
+        pdh=11500.0, traded_value_cr=180.0, rs_pct=92.0, mom_125_5_pct=42.0,
+        trigger="ORB", rv20_pct=30.0, expiry="29-Dec-2026", dte=21,
+        option=opt, ltp={**ltp, "coa_regime": "BEARISH"},
+        sector="IT", sector_status="LEADING", sector_rs_1w=4.3, sector_rs_1d=-0.34,
+        rules=cfg,
+    )
+    assert bearish_coa.approved is False
+    assert "bearish_coa_regime" in bearish_coa.vetoes
+    assert "orb_only_below_pdh" in bearish_coa.vetoes
+    assert any("lagging_intraday_sector" in v for v in bearish_coa.vetoes)
+
+    counter_idx = evaluate_high_candidate(
+        symbol="NAVINFLUOR", as_of_ist="14:15", spot=11410.0, prev_close=11049.0,
+        pdh=11200.0, traded_value_cr=180.0, rs_pct=96.0, mom_125_5_pct=42.0,
+        trigger="DONCHIAN_20+PDH", donchian_20_high=11250.0, spot_stop=10650.0,
+        rv20_pct=30.0, expiry="29-Dec-2026", dte=21, option=opt, ltp=ltp,
+        index_intraday_side=-1, index_net_writer_bias=-350000, rules=cfg,
+    )
+    assert counter_idx.approved is False
+    assert "counter_index_intraday(idx=-1)" in counter_idx.vetoes
+    assert "counter_index_writer_bias(-350000)" in counter_idx.vetoes
+
 
 def test_scan_high_momentum_filters_rs_leaders_and_runs_end_to_end():
     today = date(2026, 12, 8)
@@ -263,6 +288,173 @@ def test_scan_high_momentum_filters_rs_leaders_and_runs_end_to_end():
     assert len(rows) == 1
     assert rows[0].symbol == "S11"
     assert rows[0].approved is True, rows[0].vetoes
+
+
+def test_scan_high_momentum_orb_tightens_spot_stop_and_vetoes_orb_only():
+    today = date(2026, 12, 8)
+    expiry = (today + timedelta(days=21)).strftime("%d-%b-%Y")
+    idx_d = pd.bdate_range("2026-03-01", periods=180, tz=IST)
+    idx_5 = pd.date_range("2026-12-08 09:15", periods=10, freq="5min", tz=IST)
+
+    # S11 breaks PDH+Donchian+ORB; S10 is also RS>=90% but breaks ORB only below PDH
+    daily = {}
+    for i in range(12):
+        slope = 0.005 if i == 11 else (0.0045 if i == 10 else 0.0005 + 0.0001 * i)
+        px = 100.0 * np.exp(slope * np.arange(180))
+        if i == 11:
+            px[-1] = px[-2] * 1.04
+        hi = px * 1.005
+        if i == 10:
+            hi[-1] = px[-1] * 1.06  # high PDH so S10 stays below PDH intraday
+        daily[f"S{i}.NS"] = pd.DataFrame({
+            "open": px * 0.995, "high": hi, "low": px * 0.99,
+            "close": px, "volume": np.full(180, 1_500_000.0),
+        }, index=idx_d)
+
+    s11_spot = float(daily["S11.NS"]["close"].iloc[-1]) * 1.02
+    s10_spot = float(daily["S10.NS"]["close"].iloc[-1]) * 1.02  # > OR high, < PDH (1.06x)
+    df5_s11 = pd.DataFrame({
+        "open": [s11_spot * 0.985] * 3 + [s11_spot * 0.995] * 7,
+        "high": [s11_spot * 0.99] * 3 + [s11_spot * 1.002] * 7,
+        "low": [s11_spot * 0.978] * 3 + [s11_spot * 0.992] * 7,
+        "close": [s11_spot * 0.988] * 3 + [s11_spot] * 7,
+        "volume": [10_000.0] * 10,
+    }, index=idx_5)
+    df5_s10 = pd.DataFrame({
+        "open": [s10_spot * 0.985] * 3 + [s10_spot * 0.995] * 7,
+        "high": [s10_spot * 0.99] * 3 + [s10_spot * 1.002] * 7,
+        "low": [s10_spot * 0.978] * 3 + [s10_spot * 0.992] * 7,
+        "close": [s10_spot * 0.988] * 3 + [s10_spot] * 7,
+        "volume": [10_000.0] * 10,
+    }, index=idx_5)
+    df5_flat = pd.DataFrame({
+        "open": [100.0] * 10, "high": [101.0] * 10, "low": [99.0] * 10,
+        "close": [100.0] * 10, "volume": [10_000.0] * 10,
+    }, index=idx_5)
+
+    class StubStore:
+        def ohlcv(self, sym, tf, **kw):
+            if tf == "5m":
+                if sym == "S11.NS":
+                    return df5_s11
+                if sym == "S10.NS":
+                    return df5_s10
+                return df5_flat
+            return daily[sym]
+
+    class StubNse:
+        def market_watch(self, idx):
+            return [
+                {"symbol": f"S{i}", "series": "EQ",
+                 "lastPrice": s11_spot if i == 11 else (s10_spot if i == 10 else 100.0),
+                 "previousClose": 100.0, "totalTradedValue": 8e8}
+                for i in range(12)
+            ]
+
+    def fetcher(url, timeout):
+        if "contract-info" in url:
+            return json.dumps({"expiryDates": [expiry]}).encode()
+        spot = s10_spot if "S10" in url else s11_spot
+        return json.dumps({
+            "records": {
+                "underlyingValue": spot,
+                "data": [
+                    {
+                        "strikePrice": round(spot, 0),
+                        "CE": {
+                            "openInterest": 220, "changeinOpenInterest": -450,
+                            "totalTradedVolume": 1800, "lastPrice": 12.5,
+                            "impliedVolatility": 16.0, "buyPrice1": 12.40, "sellPrice1": 12.60,
+                        },
+                        "PE": {
+                            "openInterest": 2400, "changeinOpenInterest": 800,
+                            "totalTradedVolume": 1900, "lastPrice": 8.0,
+                            "impliedVolatility": 16.5,
+                        },
+                    },
+                    {
+                        "strikePrice": round(spot * 1.10, 0),
+                        "CE": {"openInterest": 5000, "changeinOpenInterest": -500, "totalTradedVolume": 2500, "lastPrice": 2.0},
+                        "PE": {"openInterest": 200, "lastPrice": 30.0},
+                    },
+                ],
+            }
+        }).encode()
+
+    cfg = load_config("indian_equities", "intraday")
+    rows, errs = scan_high_momentum(
+        cfg, store=StubStore(), http=ChainHttp(fetcher=fetcher, delay=0),
+        nse_source=StubNse(),
+        rules=HighFilterConfig(top_fo=100, max_cost_pct_of_prem=10.0),
+        lot_map={"S11": 100, "S10": 100},
+        today=today,
+        now_ist=datetime(2026, 12, 8, 14, 30, tzinfo=IST),
+    )
+    assert not errs
+    by_sym = {r.symbol: r for r in rows}
+    assert "S11" in by_sym and "S10" in by_sym
+    assert by_sym["S11"].approved is True, by_sym["S11"].vetoes
+    assert "ORB" in by_sym["S11"].trigger
+    assert by_sym["S11"].spot_stop == pytest.approx(round(float(df5_s11["low"].iloc[:3].min()), 2), abs=0.05)
+    assert by_sym["S10"].approved is False
+    assert "orb_only_below_pdh" in by_sym["S10"].vetoes
+
+
+def test_scan_high_momentum_confirm_close_blocks_wick_fakeout():
+    today = date(2026, 12, 8)
+    idx_d = pd.bdate_range("2026-03-01", periods=180, tz=IST)
+    idx_5 = pd.date_range("2026-12-08 09:15", periods=5, freq="5min", tz=IST)
+
+    daily = {}
+    for i in range(12):
+        slope = 0.005 if i == 11 else 0.0005 + 0.0001 * i
+        px = 100.0 * np.exp(slope * np.arange(180))
+        hi = px * 1.10  # high PDH so only ORB can trigger
+        daily[f"S{i}.NS"] = pd.DataFrame({
+            "open": px * 0.995, "high": hi, "low": px * 0.99,
+            "close": px, "volume": np.full(180, 1_500_000.0),
+        }, index=idx_d)
+
+    s11_base = float(daily["S11.NS"]["close"].iloc[-1])
+    # Bar 3 wicks above OR high (1.01x) to 1.025x, closes back inside at 1.005x; bar 4 closes at 1.012x
+    # Note: bar 4 hasn't triggered ORB on confirm_close if we test at bar 3 (4 bars total)
+    idx_4 = idx_5[:4]
+    df5_wick = pd.DataFrame({
+        "open": [s11_base] * 3 + [s11_base * 1.005],
+        "high": [s11_base * 1.01] * 3 + [s11_base * 1.025],
+        "low": [s11_base * 0.99] * 3 + [s11_base * 1.00],
+        "close": [s11_base] * 3 + [s11_base * 1.005],
+        "volume": [10_000.0] * 4,
+    }, index=idx_4)
+
+    df5_flat = pd.DataFrame({
+        "open": [100.0] * 4, "high": [101.0] * 4, "low": [99.0] * 4,
+        "close": [100.0] * 4, "volume": [10_000.0] * 4,
+    }, index=idx_4)
+
+    class StubStore:
+        def ohlcv(self, sym, tf, **kw):
+            if tf == "5m":
+                return df5_wick if sym == "S11.NS" else df5_flat
+            return daily[sym]
+
+    class StubNse:
+        def market_watch(self, idx):
+            return [
+                {"symbol": f"S{i}", "series": "EQ", "lastPrice": s11_base,
+                 "previousClose": 100.0, "totalTradedValue": 8e8}
+                for i in range(12)
+            ]
+
+    cfg = load_config("indian_equities", "intraday")
+    rows_closed, _ = scan_high_momentum(
+        cfg, store=StubStore(), http=ChainHttp(fetcher=lambda u, t: b"{}", delay=0),
+        nse_source=StubNse(),
+        rules=HighFilterConfig(top_fo=100, require_daily_breakout=False, confirm_close=True),
+        today=today,
+        now_ist=datetime(2026, 12, 8, 9, 35, tzinfo=IST),
+    )
+    assert rows_closed == []
 
 
 def test_cli_high_global_approved_and_top_fo_100(monkeypatch, tmp_path):

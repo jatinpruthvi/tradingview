@@ -636,6 +636,10 @@ def run_global_scan(
             eff_high_syms = high_symbols
             if eff_high_syms is None and option_symbols and (eff_nse is None and not hasattr(st, "source")):
                 eff_high_syms = [s for s in opt_syms if s not in INDEX_YF_MAP] if opt_syms else None
+            idx_side_shared = next(
+                (r.index_intraday_side for r in (strong_rows or weak_rows) if r.index_intraday_side != 0),
+                None,
+            )
             high_all, err_h = scan_high_momentum(
                 cfg_intraday,
                 eff_high_syms,
@@ -652,6 +656,8 @@ def run_global_scan(
                 use_cache=use_cache,
                 nse_source=eff_nse,
                 sector_context=sector_ctx or None,
+                index_intraday_side=idx_side_shared,
+                index_net_writer_bias=nifty_writer_bias,
             )
             high_approved = [r for r in high_all if r.approved]
             high_near_misses = [

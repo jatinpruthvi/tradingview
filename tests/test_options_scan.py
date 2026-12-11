@@ -743,6 +743,97 @@ def test_late_session_cutoff_and_weak_flow_index_guards():
     assert clean_ce.wall_flow == "CALL_SHORT_COVERING"
 
 
+def test_derive_wall_flow_rejects_two_sided_unwind_as_short_covering():
+    from tvlab.screener.options_scan import _derive_wall_flow
+
+    # Both CE and PE OI falling (COFORGE case: ce=-443, pe=-38) is unwinding, not covering
+    assert _derive_wall_flow(1, {"res_oi_chg": -150, "ce_oi_chg": -443, "pe_oi_chg": -38}) == "CALL_UNWINDING"
+    # Genuine call short covering requires puts not unwinding (pe_oi_chg >= 0)
+    assert _derive_wall_flow(1, {"res_oi_chg": -150, "ce_oi_chg": -443, "pe_oi_chg": 120}) == "CALL_SHORT_COVERING"
+    # Symmetric bearish case: both PE and CE falling is PUT_UNWINDING, not PUT_SHORT_COVERING
+    assert _derive_wall_flow(-1, {"sup_oi_chg": -200, "pe_oi_chg": -500, "ce_oi_chg": -40}) == "PUT_UNWINDING"
+    assert _derive_wall_flow(-1, {"sup_oi_chg": -200, "pe_oi_chg": -500, "ce_oi_chg": 80}) == "PUT_SHORT_COVERING"
+
+
+def test_opposing_coa_regime_and_lagging_sector_rs_1d_vetoed():
+    ce_bear_coa = evaluate_option_candidate(
+        symbol="COFORGE", as_of_ist="10:20", spot=2255.3,
+        or_low=2221.2, or_high=2251.9, side=1, orb_time="09:55",
+        breakout_level=2251.9, underlying_stop=2221.2, cur_r=0.11,
+        stopped=False, htf_trend=1, index_htf_trend=1, rv20_pct=35.4,
+        option=_good_opt(strike=2240.0, ltp=76.85, atm_iv=32.9),
+        ltp=_good_ltp(coa_regime="BEARISH"),
+        sector="IT", sector_status="LEADING", sector_rs_1d=-0.34,
+        rules=OptionFilterConfig.weak(),
+    )
+    assert ce_bear_coa.approved is False
+    assert "opposing_coa_regime(BEARISH)" in ce_bear_coa.vetoes
+    assert any("lagging_intraday_sector" in v for v in ce_bear_coa.vetoes)
+
+    pe_bull_coa = evaluate_option_candidate(
+        symbol="BULLPE", as_of_ist="10:30", spot=980.0,
+        or_low=990.0, or_high=1000.0, side=-1, orb_time="10:00",
+        breakout_level=990.0, underlying_stop=1000.0, cur_r=0.20,
+        stopped=False, htf_trend=-1, index_htf_trend=-1, rv20_pct=30.0,
+        option=_good_opt(option_type="PE", atm_iv=20.0),
+        ltp=_good_ltp(coa_regime="BULLISH"),
+        sector="Auto", sector_status="LEADING", sector_rs_1d=0.55,
+    )
+    assert pe_bull_coa.approved is False
+    assert "opposing_coa_regime(BULLISH)" in pe_bull_coa.vetoes
+    assert any("strong_intraday_sector_for_pe" in v for v in pe_bull_coa.vetoes)
+
+
+def test_scan_live_options_defaults_to_confirm_close_blocking_wick_fakeout():
+    from datetime import date, timedelta
+    from zoneinfo import ZoneInfo
+    from tvlab.config import load_config
+    from tvlab.screener.options_scan import scan_live_options
+
+    ist = ZoneInfo("Asia/Kolkata")
+    day = date(2026, 12, 7)
+    idx5 = pd.date_range("2026-12-07 09:15", periods=5, freq="5min", tz=ist)
+    # Bar 3 wicks above OR high (100.5) to 100.9, but closes back inside at 100.2; bar 4 also stays inside
+    df5 = pd.DataFrame({
+        "open": [100.0, 100.0, 100.0, 100.2, 100.1],
+        "high": [100.5, 100.4, 100.3, 100.9, 100.3],
+        "low": [99.5, 99.6, 99.7, 100.0, 99.9],
+        "close": [100.1, 100.0, 100.2, 100.2, 100.1],
+        "volume": [100_000.0] * 5,
+    }, index=idx5)
+    idx1d = pd.bdate_range("2026-08-01", periods=80, tz=ist)
+    df1d = pd.DataFrame({
+        "open": [90.0 + i * 0.12 for i in range(80)],
+        "high": [91.5 + i * 0.12 for i in range(80)],
+        "low": [88.5 + i * 0.12 for i in range(80)],
+        "close": [90.5 + i * 0.12 for i in range(80)],
+        "volume": [1_000_000.0] * 80,
+    }, index=idx1d)
+
+    class StubStore:
+        def ohlcv(self, sym, tf, **kw):
+            return df5 if tf == "5m" else df1d
+
+    expiry = (day + timedelta(days=20)).strftime("%d-%b-%Y")
+    cfg = load_config("indian_equities", "intraday")
+    cands_default, _ = scan_live_options(
+        cfg, ["RELIANCE"], store=StubStore(),
+        http=ChainHttp(fetcher=lambda u, t: json.dumps({"expiryDates": [expiry]}).encode(), delay=0),
+        rules=OptionFilterConfig(include_delivery=False, require_htf_alignment=False),
+        today=day,
+    )
+    assert cands_default[0].approved is False
+    assert "no_orb_signal" in cands_default[0].vetoes
+
+    cands_wick, _ = scan_live_options(
+        cfg, ["RELIANCE"], store=StubStore(),
+        http=ChainHttp(fetcher=lambda u, t: json.dumps({"expiryDates": [expiry]}).encode(), delay=0),
+        rules=OptionFilterConfig(include_delivery=False, require_htf_alignment=False, confirm_close=False),
+        today=day,
+    )
+    assert "no_orb_signal" not in cands_wick[0].vetoes
+
+
 def test_vol_regime_sizing_scales_live_lots_and_defaults_off():
     base = dict(
         symbol="RELIANCE", as_of_ist="10:25", spot=1373.2,

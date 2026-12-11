@@ -651,3 +651,63 @@ def test_vertical_debit_spread_reduces_entry_cost_and_theta_bleed():
     )
     assert bad.trades.empty
     assert bad.skipped.get("invalid_spread_strikes") == 1
+
+
+def test_simulate_options_pending_limit_ttl_wall_clock_and_total_idea_age():
+    cfg = load_config("indian_equities", "intraday")
+    # 16 5m bars from 10:00 to 11:15 IST (contiguously spaced by 5 min)
+    idx = pd.date_range("2026-12-08 10:00", periods=16, freq="5min", tz="Asia/Kolkata")
+    # Signal at bar 1 (10:05). Bar 2..5 stay flat/up so passive limit (-250 bps) never fills -> entry_timeout!
+    df = pd.DataFrame({
+        "open": [25000.0] * 16,
+        "high": [25020.0] * 16,
+        "low": [24995.0] * 16,
+        "close": [25000.0] * 16,
+        "volume": [0.0] * 16,
+    }, index=idx)
+    sigs = pd.DataFrame({"signal": [0.0] + [1.0] + [0.0] * 14, "stop": [24900.0] * 16}, index=idx)
+
+    res_to = simulate_options(
+        df, sigs, cfg,
+        OptionSimConfig(
+            entry_style="limit_at_signal",
+            entry_limit_offset_bps=250.0,
+            entry_timeout_min=5.0,
+            entry_fill_assumption="cross",
+            max_hold_min=30.0,
+            max_hold_bars=6,
+            max_total_idea_age_min=35.0,
+            min_rv20_pct=None,
+        ),
+        symbol="NIFTY", timeframe="5m",
+    )
+    assert len(res_to.trades) == 0
+    assert res_to.skipped.get("entry_timeout", 0) == 1
+
+    # Bar 4 (10:20, 15m after signal at 10:05) dips sharply so limit fills under 30m TTL,
+    # and max_total_idea_age_min=35.0 forces time_exit at 10:40 (20m hold, 35m total from 10:05)
+    df_fill = df.copy()
+    df_fill.iloc[4, df_fill.columns.get_loc("low")] = 24880.0
+    df_fill.iloc[4, df_fill.columns.get_loc("close")] = 24990.0
+    res_tot = simulate_options(
+        df_fill, sigs, cfg,
+        OptionSimConfig(
+            entry_style="limit_at_signal",
+            entry_limit_offset_bps=200.0,
+            entry_timeout_min=30.0,
+            entry_fill_assumption="cross",
+            max_hold_min=30.0,
+            max_hold_bars=12,
+            max_total_idea_age_min=35.0,
+            use_underlying_stop=False,
+            premium_stop_pct=0.90,
+            premium_target_mult=None,
+            min_rv20_pct=None,
+        ),
+        symbol="NIFTY", timeframe="5m",
+    )
+    assert len(res_tot.trades) == 1
+    tr = res_tot.trades.iloc[0]
+    assert tr["exit_reason"] == "time_exit"
+    assert tr["entry_time"] == idx[4]
+    assert tr["exit_time"] == idx[8]
