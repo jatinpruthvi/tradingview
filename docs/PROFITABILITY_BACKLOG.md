@@ -101,6 +101,62 @@ Caveats, because they bound the result: names are picked by *today's* traded
 value (survivorship and liquidity bias), the intraday sample is one 60-session
 window (Yahoo's cap), and the ICs are cost-free.
 
+**Order blocks as an entry trigger** (measured, negative — no strategy code
+changed): `smc_trend` lets an unmitigated order block trigger an entry
+(`entry_mode: sweep_or_zone`) and lets it stand in for a fresh BOS/CHoCH in the
+confirmation gate. Measured on BTC/ETH/SOL 4h, 20,000 bars each (~9 years), with
+the zone as the trigger so the OB sample is large enough to test. Every entry was
+evaluated in isolation with the engine's own rules — next-open entry, gap-aware
+stops, pessimistic intrabar, the 90-bar time exit, 30 bp round trip — after the
+evaluator reproduced all 21 engine trades exactly.
+
+| arm | n | win % | mean R net | 95 % CI | mean R gross |
+|---|---:|---:|---:|---|---:|
+| in OB | 3,982 | 34.6 | **-0.342** | [-0.381, -0.301] | -0.231 |
+| not in OB | 8,695 | 38.5 | **-0.210** | [-0.236, -0.181] | -0.104 |
+| in OB, long | 1,967 | 36.1 | -0.278 | — | -0.168 |
+| not OB, long | 4,157 | 38.9 | -0.194 | — | -0.088 |
+| in OB, short | 2,015 | 33.2 | -0.404 | — | -0.293 |
+| not OB, short | 4,538 | 38.1 | -0.224 | — | -0.120 |
+
+**Order blocks subtract.** The zone does 0.13R *worse* than the rest of the setup
+family, the two CIs do not overlap, and the ordering holds on longs and shorts
+separately. 8,682 of the 8,695 out-of-OB entries are FVG-tagged, so the better
+location is the fair-value gap, not the block. Cost is only 0.107R of the OB
+arm's loss and its gross mean is still -0.231R: this is not a cost problem, the
+entries themselves are worse. The OB-vs-FVG gap (0.13R) is slightly larger than
+the entire round trip (0.116R at the median 2.59 % risk).
+
+**The control matters, and it is unflattering to both arms.** Matched on absolute
+price distance, random entries do far worse (-0.454R) and both arms look like
+they beat chance. That control is unfair: a fixed absolute stop is too tight for
+a random bar whose ATR is higher. Once the control is matched on ATR — same
+sides, same stop/target in ATR units, clamped 0.25-4x — neither arm beats random
+location (OB edge -0.081R, p = 1.00; non-OB +0.001R, p = 0.43). The honest
+reading is that these entry bars are not special once volatility is controlled,
+and the zone certainly is not.
+
+**The shipped configuration cannot answer this.** `entry_mode: sweep` produced
+112 entries across the same nine years: -0.053R, 95 % CI [-0.271, +0.169],
+P(mean > 0) = 0.30. Indistinguishable from zero, and far too few to tune a
+component against — the same vacuity the lookahead audit now reports on this
+strategy's default sample.
+
+**Decision: no code change.** Dropping OB would move entries from -0.342R to
+-0.210R, i.e. make a losing arm less bad, on one timeframe in one asset class, in
+a mode that is not shipped. Tuning a component on a negative result from a
+non-shipped path is how the search space grows without producing an edge. What it
+does support: do not add weight to order blocks, and do not spend trials on OB
+freshness / width / impulse refinements until the base trigger is shown positive.
+This is the same shape as the option-chain result above — two different
+"everyone watches this level" hypotheses, both failing to discriminate.
+
+Caveats: crypto 4h only; per-signal evaluation ignores capital and position
+blocking (it measures whether location carries information, not a deployable
+return); targets are capped by the liquidity pool, so R:R varies. Reproduce with
+`python scripts/ob_zone_study.py`; it writes `output/ob_zone_study/` and fails
+loudly if its evaluator stops matching the engine.
+
 **Opening-range breakout (ORB)** (measured, and now registered as `orb`): the only
 gross edge found in this project that is not noise. Rule: take the high and low of
 the first 15 minutes, trade the first break of that range, stop at the other side,
