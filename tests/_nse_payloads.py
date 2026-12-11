@@ -22,8 +22,17 @@ def _recording(responses):
     return fetcher, calls
 
 
-def _yahoo_payload(n=40, start_min=555, day="2026-11-20", price0=1000.0, with_nulls=False):
-    """A Yahoo v8 chart response of 5m bars inside the NSE session."""
+def _yahoo_payload(n=40, start_min=555, day=None, price0=1000.0, with_nulls=False):
+    """A Yahoo v8 chart response of 5m bars inside the NSE session.
+
+    ``day`` defaults to two days ago rather than a pinned date: callers build
+    their request window from "now" (the 1m cap is only eight days), and a fixed
+    day silently falls outside that window as the calendar advances - the bars
+    are then filtered as out-of-window and the test fails for a clock reason,
+    not a code reason.
+    """
+    if day is None:
+        day = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=2)).strftime("%Y-%m-%d")
     base = pd.Timestamp(f"{day} 00:00", tz="UTC") + pd.Timedelta(minutes=start_min - 330)
     ts = [int((base + pd.Timedelta(minutes=5 * i)).timestamp()) for i in range(n)]
     close = [price0 * (1 + 0.001 * i) for i in range(n)]

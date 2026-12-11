@@ -109,22 +109,116 @@ def check_function(
                       leaks=leaks, ok=ok, detail=detail)
 
 
+def _bias_prefix_completed_by(bias: pd.DataFrame, upto: pd.Timestamp) -> pd.DataFrame:
+    """Native HTF rows knowable at ``upto``, shaped like a production frame.
+
+    Two things have to be true at once:
+
+    * A bar stamped ``T`` covers ``[T, T + period)`` and only closes at
+      ``T + period``. Slicing on ``index <= upto`` would hand the strategy the
+      bar that is still forming at the cut - exactly the information production
+      does not have - so it would let a strategy that peeks at the newest row
+      (or aligns without the one-bar shift) slip through.
+    * ``align_indicator`` publishes a bar's value by shifting it onto the *next*
+      row's timestamp. Dropping the row after the last completed bar therefore
+      hides that last completed bar's value, which production *does* have by its
+      close. That artefact is a false positive, not a leak.
+
+    So the completed bars are kept and the following (still-forming) bar is
+    appended as a **carrier**: its index is real, its OHLCV is NaN. The aligner
+    uses the index to publish the last completed value at the right timestamp,
+    while any direct read of the carrier sees NaN instead of tomorrow's prices.
+
+    The frame stays **native** (on its own HTF index), because that is the shape
+    ``trend_filter`` expects; reindexing to the execution index first is what
+    used to turn this check into a test of a path that never runs.
+    """
+    if bias is None or len(bias) == 0:
+        return bias
+
+    from ..data.base import detect_timeframe, timeframe_seconds
+
+    tf = detect_timeframe(bias)
+    period: Optional[pd.Timedelta] = None
+    if tf:
+        try:
+            period = pd.Timedelta(seconds=timeframe_seconds(tf))
+        except Exception:  # noqa: BLE001 - unknown spacing is handled below
+            period = None
+    if period is None:
+        # Unknown spacing: keep rows stamped strictly before the cut. That drops
+        # at most one extra bar and is still causal.
+        return bias.loc[bias.index < upto]
+
+    complete = bias.index + period <= upto
+    kept = bias.loc[complete]
+    nxt = bias.loc[~complete]
+    if len(kept) and len(nxt):
+        carrier = nxt.iloc[[0]].copy()
+        carrier[bias.columns] = np.nan
+        kept = pd.concat([kept, carrier])
+    return kept
+
+
 def check_strategy(strategy, df: pd.DataFrame, bias: Optional[pd.DataFrame] = None,
                    cuts: Optional[Sequence[int]] = None) -> LeakReport:
-    """Lookahead test for a full strategy, including its bias frame handling."""
+    """Lookahead test for a full strategy, including its bias frame handling.
+
+    ``bias`` must be a **native** higher-timeframe frame, the shape production
+    hands the strategy. It is truncated per cut to the bars that had closed by
+    that cut, never reindexed onto the execution index: reindexing a daily frame
+    onto a 4h index leaves only the coincident midnight rows and NaNs in
+    between, so the strategy would compute its trend filter on a series it never
+    sees in production and the acceptance test would prove nothing about the
+    real bias path.
+
+    The appended detail says how many native bias bars each cut received and
+    whether the frame actually changed the strategy's output. A strategy whose
+    signals are identical with and without the bias is reported as such: the
+    truncation passed, but its bias gate was not exercised.
+    """
     def fn(sub: pd.DataFrame) -> pd.DataFrame:
         if bias is None:
             return strategy.signals(sub)
-        sub_bias = bias.reindex(sub.index)
-        return strategy.signals(sub, sub_bias)
+        if len(sub) == len(df) and sub.index.equals(df.index):
+            # the reference run is production: the bias frame exactly as the
+            # pipeline would pass it. Only the prefixes are truncated, so any
+            # future-row reading shows up as a prefix/full disagreement.
+            return strategy.signals(sub, bias)
+        return strategy.signals(sub, _bias_prefix_completed_by(bias, sub.index[-1]))
 
     out = check_function(fn, df, target=f"strategy:{strategy.name}", cuts=cuts)
 
-    # A leak in the BIAS frame is the subtlest kind: the trend filter is computed
-    # on a higher timeframe, and if that frame is aligned with the *current*,
-    # partially-formed HTF bar, every execution bar inside it sees the future.
+    baseline: Optional[pd.DataFrame] = None
     if bias is not None:
-        out.detail += " | bias frame reindexed to the execution index per cut"
+        per_cut = [len(_bias_prefix_completed_by(bias, df.index[c - 1])) for c in out.cuts]
+        counts = (f"{len(bias)} bars at full length"
+                  + (f", {per_cut} at cuts {out.cuts}" if per_cut else ""))
+        try:
+            baseline = strategy.signals(df)
+            with_bias = strategy.signals(df, bias)
+        except Exception as exc:  # noqa: BLE001 - the probe is advisory only
+            note = f"; bias-effect probe failed: {exc}"
+        else:
+            note = ("" if not with_bias.equals(baseline) else
+                    "; the bias frame does not change this strategy's output, so its "
+                    "bias gate was not exercised")
+        out.detail += (f" | bias passed native; cuts truncated to completed bars "
+                       f"({counts}){note}")
+    else:
+        try:
+            baseline = strategy.signals(df)
+        except Exception:  # noqa: BLE001 - the note below is optional
+            baseline = None
+
+    # A truncation test on a flat strategy proves nothing - there are no signals
+    # whose causality could change. Say so rather than printing a green tick.
+    if baseline is not None and "signal" in baseline:
+        n_sig = int((pd.to_numeric(baseline["signal"], errors="coerce")
+                     .fillna(0.0) != 0.0).sum())
+        if n_sig == 0:
+            out.detail += (" | 0 non-zero signals on this sample, so the truncation "
+                           "comparison had nothing to check")
     return out
 
 

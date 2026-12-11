@@ -7,10 +7,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tvlab.data.base import align_to_execution, resample
+from tvlab.data.base import resample
 from tvlab.data.synthetic import basket
 from tvlab.indicators.smc import smc_features
 from tvlab.strategy import available, get
+from tvlab.strategy.base import Strategy, blank_signals
 from tvlab.validation import lookahead as LA
 
 
@@ -21,7 +22,8 @@ def df():
 
 @pytest.fixture(scope="module")
 def bias(df):
-    return align_to_execution(resample(df, "1d"), df)
+    # native daily bars - exactly what DataStore.bias_frame returns in production
+    return resample(df, "1d")
 
 
 CUTS = (400, 550, 700)
@@ -86,8 +88,8 @@ def test_centred_rolling_window_would_leak(df):
     assert not r.ok, "detector missed a centred rolling window"
 
 
-def test_bias_frame_alignment_is_causal(df):
-    a = LA.check_alignment(df, resample(df, "1d"))
+def test_bias_frame_alignment_is_causal(df, bias):
+    a = LA.check_alignment(df, bias)
     assert a["ok"], a
     assert a["exec_rows"] == len(df)
 
@@ -107,3 +109,149 @@ def test_bias_alignment_detector_catches_an_unshifted_leak(df):
              .ffill().reindex(df.index))
     leaks = LA._alignment_violations(native["close"], leaky, df.index, period)
     assert leaks, "detector missed an unshifted (in-progress) bias alignment"
+
+
+def test_bias_prefix_contains_only_completed_bars_plus_a_carrier(df):
+    """Completed bars stay; the still-forming bar is kept as a NaN carrier.
+
+    The carrier exists only so ``align_indicator``'s row-shift can publish the
+    last completed bar at its close timestamp - its prices must never be
+    visible, or the cut would still contain the in-progress bar.
+    """
+    from tvlab.data.base import detect_timeframe, timeframe_seconds
+
+    native = resample(df, "1d")
+    cut_ts = df.index[399]
+    period = pd.Timedelta(seconds=timeframe_seconds(detect_timeframe(native)))
+    prefix = LA._bias_prefix_completed_by(native, cut_ts)
+    complete = prefix.index + period <= cut_ts
+    assert complete[:-1].all()
+    assert not complete[-1], "expected an in-progress carrier row last"
+    assert prefix.iloc[-1].isna().all(), "the carrier row leaked future prices"
+    assert len(prefix) < len(native)
+
+
+def test_strategy_check_hands_the_strategy_native_bias(df):
+    """The audit must pass native HTF rows, not a frame reindexed onto exec bars.
+
+    Reindexing a daily frame onto a 4h index keeps one row in six and leaves NaNs
+    between - a shape production never produces - so the old check tested a
+    trend filter computed on a series the strategy will never see.
+    """
+    from tvlab.data.base import detect_timeframe, timeframe_seconds
+
+    native = resample(df, "1d")
+    cut = 450
+    seen = []
+
+    class Recorder(Strategy):
+        name = "recorder"
+
+        def signals(self, d, bias=None):
+            if bias is not None:
+                seen.append(bias)
+            return blank_signals(d)
+
+    out = LA.check_strategy(Recorder({}), df, native, cuts=(cut,))
+    assert out.ok
+    assert len(seen) >= 2, "the strategy never received a bias frame"
+    full_bias, prefix_bias = seen[0], seen[1]
+    assert prefix_bias.index.isin(native.index).all(), "bias was reindexed onto the execution index"
+    period = pd.Timedelta(seconds=timeframe_seconds(detect_timeframe(native)))
+    complete = prefix_bias.index + period <= df.index[cut - 1]
+    assert complete[:-1].all()
+    assert prefix_bias.iloc[-1].isna().all(), "the carrier row leaked future prices"
+    assert len(prefix_bias) < len(full_bias)
+    assert "native" in out.detail
+
+
+def test_strategy_check_catches_an_unshifted_bias_alignment(df):
+    """Positive control: the classic multi-timeframe leak must be flagged.
+
+    Forward-filling the in-progress daily close onto the 4h index hands every
+    intraday bar the day's not-yet-formed close. With the prefix's carrier row
+    NaN, the unshifted path can only see the previous day there, so prefix and
+    full run disagree and the audit fails - as it must.
+    """
+    class Unshifted(Strategy):
+        name = "unshifted_bias"
+
+        def signals(self, d, bias=None):
+            out = blank_signals(d)
+            if bias is not None and len(bias):
+                aligned = (bias["close"].reindex(d.index.union(bias.index))
+                           .ffill().reindex(d.index))
+                out["signal"] = np.sign(aligned.diff().fillna(0.0)).to_numpy()
+            return out
+
+    out = LA.check_strategy(Unshifted({}), df, resample(df, "1d"))
+    assert not out.ok, "audit missed an unshifted multi-timeframe alignment"
+
+
+def test_strategy_check_catches_reading_the_newest_bias_bar(df):
+    """Positive control: using the last bias row for every row leaks.
+
+    The full run gets the production frame, so its last row is real; a prefix
+    ends on a NaN carrier, so the values disagree and the audit fails.
+    """
+    class Peek(Strategy):
+        name = "peek_bias"
+
+        def signals(self, d, bias=None):
+            out = blank_signals(d)
+            if bias is not None and len(bias):
+                out["signal"] = float(bias["close"].iloc[-1])
+            return out
+
+    out = LA.check_strategy(Peek({}), df, resample(df, "1d"))
+    assert not out.ok, "audit missed a strategy reading the newest bias bar"
+
+
+def test_flat_strategy_audit_is_reported_as_vacuous(df):
+    """A green tick from a strategy that never trades is misleading, so it is named."""
+    class Flat(Strategy):
+        name = "flat"
+
+        def signals(self, d, bias=None):
+            return blank_signals(d)
+
+    out = LA.check_strategy(Flat({}), df)
+    assert out.ok
+    assert "nothing to check" in out.detail
+
+
+def test_active_strategy_audit_is_not_reported_as_vacuous(df):
+    class Momentum(Strategy):
+        name = "momentum"
+
+        def signals(self, d, bias=None):
+            out = blank_signals(d)
+            out["signal"] = np.sign(d["close"].diff().fillna(0.0)).to_numpy()
+            return out
+
+    out = LA.check_strategy(Momentum({}), df)
+    assert out.ok
+    assert "nothing to check" not in out.detail
+
+
+def test_strategy_using_the_real_trend_filter_is_causal(df):
+    """The truncation itself must not manufacture a false leak at the cut.
+
+    A prefix ends on a bar whose completed-day state is only just visible; if
+    the bias were sliced on ``index <= cut`` instead, or reindexed, the prefix
+    would disagree with the full run here.
+    """
+    from tvlab.strategy.base import trend_filter
+
+    class Trend(Strategy):
+        name = "trend_only"
+
+        def signals(self, d, bias=None):
+            out = blank_signals(d)
+            out["signal"] = trend_filter(d, bias, 20, 14, 0.0, mode="ema_slope",
+                                         slope_lookback=3).to_numpy()
+            return out
+
+    out = LA.check_strategy(Trend({}), df, resample(df, "1d"))
+    assert out.ok, out.leaks
+    assert "nothing to check" not in out.detail
